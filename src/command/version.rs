@@ -27,7 +27,7 @@ static OS: LazyLock<String> = LazyLock::new(|| {
         .unwrap_or_else(|_| "unknown".to_string());
     let binding = System::cpu_arch();
     let arch = arch_name(&binding);
-    format!("§7Running on {os} (kernel: §7{kernel} §7| §7arch: §7{arch})§r")
+    format!("§7Running on {os} (build: §7{kernel} §7| §7arch: §7{arch})§r")
 });
 
 #[derive(Eq, PartialEq, Debug)]

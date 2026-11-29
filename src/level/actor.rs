@@ -13,21 +13,29 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tracing::warn;
 
-use crate::entity::{ItemDrop, PlayerDirectory, RegionPlayer, within_view_distance};
+use crate::entity::{FallingBlock, ItemDrop, PlayerDirectory, RegionPlayer, within_view_distance};
 use crate::entity::{ITEM_LIFETIME, ITEM_PICKUP_DELAY};
 use crate::network::protocol::item::ItemStack;
 use crate::network::protocol::item_entity::TakeItemEntityPacket;
+use crate::network::protocol::container::{
+    ContainerClosePacket, ContainerOpenPacket,
+};
+use crate::network::protocol::container_set_content::ContainerSetContentPacket;
+use crate::network::protocol::update_block::UpdateBlockPacket;
+use crate::item::containers::{BlockPos, ContainerRegistry, KIND_FURNACE, KIND_WORKBENCH};
 use crate::network::protocol::move_entity::{MoveEntityEntry, MoveEntityPacket};
 use crate::network::protocol::move_player::{EYE_HEIGHT, MovePlayerPacket};
 use crate::network::protocol::remove_entity::RemoveEntityPacket;
+use crate::network::SendCmd;
 use crate::level::chunk_loader::ChunkLoader;
 use crate::level::chunk_io::ChunkIoPool;
 use crate::block::placement::Placement;
 use crate::level::chunk_manager::ChunkManager;
 use crate::level::format::chunk::Chunk;
+use crate::level::physics::{self, CellChange, UpdateQueue};
 use crate::level::light::{LightReceipt, LightService};
 use crate::level::generator::Generator;
-use crate::level::region::RegionId;
+use crate::level::region::{PlayerIndex, RegionId};
 use crate::level::region_handler::{self, PacketResult};
 use crate::network::protocol::full_chunk_data::{FullChunkDataPacket, ORDER_COLUMNS};
 
@@ -105,6 +113,43 @@ pub enum RegionEvent {
         item: i16,
         ok: bool,
     },
+    // 服务端自发的方块改动(液体流动) 只让 global 广播 不碰背包
+    BlockChanged {
+        // (x, y, z, 新 id, 新 meta) 每格一条 UpdateBlockPacket
+        cells: Vec<CellChange>,
+    },
+    // 重力方块失去支撑 请求 global 分配 eid 后回投 AddFallingBlock 生成实体
+    // 此时方块还在原地 由回投消息负责清除并生成实体
+    FallRequested {
+        x: i32,
+        y: i32,
+        z: i32,
+        id: u8,
+        meta: u8,
+    },
+    // 下落方块落地时目标格被占 原版 spawnAtLocation 掉落物品
+    // region 线程没有 eid 分配器 交给 global 分配后回投 AddDrop
+    FallingBlockDropped {
+        x: i32,
+        y: i32,
+        z: i32,
+        id: u8,
+        meta: u8,
+        creative: bool,
+    },
+    // 玩家投掷/发射投射物 region 线程没有 eid 分配器
+    // 交给 global 分配后回投 LaunchProjectile 让属主分片生成实体
+    LaunchProjectile {
+        kind: crate::entity::projectile::ProjectileKind,
+        position: (f32, f32, f32),
+        direction: (f32, f32, f32),
+        speed: f32,
+    },
+    // 下落方块砸中玩家 让 global 扣血并下发 SetHealth/受击动画
+    DamagePlayer {
+        addr: SocketAddr,
+        damage: i32,
+    },
     // 点门开关的结果 翻转的是下半格 meta 的 0x04
     // 只有真的翻了门才会发这条 非门/没配对下半一律静默
     DoorToggled {
@@ -113,27 +158,6 @@ pub enum RegionEvent {
         y: i32,
         z: i32,
         id: u8,
-        meta: u8,
-    },
-    // 客户端拖动某个容器窗口的槽位 由 global 的容器注册表存档
-    ContainerSlot {
-        addr: SocketAddr,
-        window_id: u8,
-        slot: usize,
-        item: Option<crate::network::protocol::item::ItemStack>,
-    },
-    // 关窗 清掉玩家与容器的关联
-    ContainerClosed { addr: SocketAddr },
-    // 点了工作台/熔炉/箱子 让 global 下发 ContainerOpen 打开界面
-    ContainerOpen {
-        addr: SocketAddr,
-        window_id: u8,
-        kind: u8,
-        slots: u16,
-        x: i32,
-        y: i32,
-        z: i32,
-        // 熔炉朝向 点亮/熄火广播方块时要保留
         meta: u8,
     },
     // 掉落物被拾取 global region 据此加背包并刷新界面
@@ -150,11 +174,20 @@ pub enum RegionEvent {
     RegionIdle {
         region: RegionId,
     },
+    // 跨界的区块找不到属主分片（空闲回收后还没重建）
+    // global region 按需把分片建回来，下一拍重投就能成功
+    EnsureRegion {
+        region: RegionId,
+    },
     // 玩家跨分片迁移完成 global region 据此更新归属表与镜像
     PlayerRegion {
         addr: SocketAddr,
         region: RegionId,
         state: Box<crate::entity::PlayerState>,
+    },
+    // 异步包处理后的玩家状态回写（只含被这次包改动的玩家）
+    PlayersSync {
+        players: Vec<(SocketAddr, crate::entity::PlayerState)>,
     },
     // 分片每秒上报一次自身耗时与规模 global region 只读镜像供 /tps 展示
     Health {
@@ -250,10 +283,6 @@ pub(crate) enum RegionMsg {
         addr: SocketAddr,
         state: Box<crate::entity::PlayerState>,
     },
-    // global region 的 GC 标记结果 本分片可达的区块
-    Gc {
-        live_chunks: HashSet<(i32, i32)>,
-    },
     // 跨分片迁移 由源分片投递 目标分片接管玩家并重建视野
     Transfer {
         addr: SocketAddr,
@@ -267,13 +296,21 @@ pub(crate) enum RegionMsg {
         yaw: f32,
         pitch: f32,
     },
+    // 另一分片的玩家视野覆盖到本分片：整集替换该玩家的兴趣区块
+    // 空集表示玩家离开/转移，删掉这份兴趣
+    ViewInterest {
+        player: SocketAddr,
+        chunks: Vec<(i32, i32)>,
+    },
     // 玩家包交给本分片消费 global region 只等一份下行与玩家状态快照
+    // 注入了网络写通道时 reply 为 None：分片直接把回包发出去，
+    // 玩家状态用 PlayersSync 事件回写 global 镜像，主线程不再阻塞等分片
     HandlePacket {
         addr: SocketAddr,
         packet: Vec<u8>,
         gamemode: u8,
         view_distance: i32,
-        reply: Sender<PacketResult>,
+        reply: Option<Sender<PacketResult>>,
     },
     // 网络层请求挖掉一格 挖完回一条 BlockBroken 事件
     BreakBlockFor {
@@ -282,13 +319,6 @@ pub(crate) enum RegionMsg {
         y: i32,
         z: i32,
     },
-    // 熔炉点燃/熄火 分片把方块 id 在 61/62 之间切 客户端重载区块也一致
-    SetFurnaceLit {
-        x: i32,
-        y: i32,
-        z: i32,
-        lit: bool,
-    },
     // 网络层请求开关门 分片翻转下半格 meta 的 0x04 回一条 DoorToggled
     ToggleDoorFor {
         addr: SocketAddr,
@@ -296,12 +326,22 @@ pub(crate) enum RegionMsg {
         y: i32,
         z: i32,
     },
-    // 网络层请求打开被点方块的容器 UI 分片读方块判定窗口类型
+    // 网络层请求打开被点方块的容器 UI 分片自己开窗并下发内容
     OpenContainerFor {
         addr: SocketAddr,
         x: i32,
         y: i32,
         z: i32,
+    },
+    // 玩家所在分片转发过来的容器槽位变更（方块属主分片落地）
+    ContainerSlotFor {
+        addr: SocketAddr,
+        slot: usize,
+        item: Option<ItemStack>,
+    },
+    // 关窗/玩家离开 通知方块属主分片解除打开关联
+    ContainerCloseFor {
+        addr: SocketAddr,
     },
     // 网络层请求放置 放完回一条 BlockPlaced 事件
     PlaceBlockFor {
@@ -314,6 +354,42 @@ pub(crate) enum RegionMsg {
         cells: Placement,
         // 手持物品 id 放置失败要原样退回
         item: i16,
+    },
+    // 发射投射物(弓箭/雪球/蛋/末影珍珠) global 分配 eid 后回投属主分片生成
+    LaunchProjectile {
+        eid: i64,
+        kind: crate::entity::projectile::ProjectileKind,
+        position: (f32, f32, f32),
+        direction: (f32, f32, f32),
+        speed: f32,
+    },
+    // 功能物品(桶/打火石/锄头/骨粉)对方块使用
+    // 分片读世界方块后用纯函数判定 原子应用改动 + 回写背包物品
+    UseItemOn {
+        addr: SocketAddr,
+        item: crate::network::protocol::item::ItemStack,
+        // 被点方块坐标 和 点击面相邻格(放置位置)
+        click: (i32, i32, i32),
+        target: (i32, i32, i32),
+        slot: usize,
+    },
+    // global 分配好 eid 后回投: 清除重力方块并生成下落实体
+    AddFallingBlock {
+        eid: i64,
+        x: i32,
+        y: i32,
+        z: i32,
+        id: u8,
+        meta: u8,
+        creative: bool,
+    },
+    // 测试直接写方块(绕过放置判定) 用于布置物理场景
+    #[cfg(test)]
+    SetBlockForTest {
+        x: i32,
+        y: i32,
+        z: i32,
+        id: u8,
     },
     // 方块被挖掉 属主分片就地生成掉落物
     AddDrop {
@@ -378,6 +454,11 @@ struct IoState {
     waiters: HashMap<(i32, i32), Vec<Waiter>>,
     // 进行中的跨界代发 归零才回 ForeignDone
     foreign_pending: HashMap<SocketAddr, ForeignPending>,
+    // 等光照算完才能下发的跨界区块：坐标 -> (目标玩家, 请求方分片)。
+    // 属主分片里刚生成的区块 lit=false、天空光全 0，此时若按 ForeignChunk 直接
+    // payload() 下发，客户端拿到的是全黑区块——能挖有碰撞但画面空白。
+    // 这里先挂起，等 LightDone 把光照回写、lit 打开后再真正下发并结算。
+    foreign_lit_wait: HashMap<(i32, i32), Vec<(SocketAddr, RegionId)>>,
 }
 
 impl IoState {
@@ -387,6 +468,27 @@ impl IoState {
             self.pool.submit(x, z, tx.clone());
         }
         self.waiters.entry((x, z)).or_default().push(waiter);
+    }
+
+    // 归属一个跨界代发的 remaining，归零时回 ForeignDone 让请求方结算 pending_foreign
+    // 返回本块是否为该玩家的最后一块
+    fn settle_foreign(&mut self, addr: SocketAddr, registry: &Arc<RegionRegistry>) {
+        let done = if let Some(fp) = self.foreign_pending.get_mut(&addr) {
+            fp.remaining = fp.remaining.saturating_sub(1);
+            fp.remaining == 0
+        } else {
+            false
+        };
+        if done {
+            if let Some(fp) = self.foreign_pending.remove(&addr) {
+                if let Some(t) = registry.lookup(fp.ack) {
+                    let _ = t.send(RegionMsg::ForeignDone {
+                        addr,
+                        count: fp.total,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -402,16 +504,19 @@ impl RegionHandle {
     // loader 是跨 region 共享的 每个区域文件内部自己加锁
     // registry 登记自己 让别的分片能投递过来
     // io 是全局共享的区块加载线程池 region 线程不再同步读盘
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         id: RegionId,
         loader: Option<Arc<ChunkLoader>>,
         generator: Generator,
         registry: Arc<RegionRegistry>,
         directory: Arc<PlayerDirectory>,
+        player_index: Arc<PlayerIndex>,
         idle_ticks: u64,
         view_distance: i32,
         io: Arc<ChunkIoPool>,
         light: Arc<LightService>,
+        network_sink: Option<tokio::sync::mpsc::Sender<SendCmd>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         registry.register(id, tx.clone());
@@ -439,10 +544,12 @@ impl RegionHandle {
                     thread_outbound,
                     thread_registry,
                     thread_directory,
+                    player_index,
                     idle_ticks,
                     view_distance,
                     io,
                     light,
+                    network_sink,
                 );
             })
             .expect("创建 region 线程失败");
@@ -481,8 +588,40 @@ impl RegionHandle {
         let _ = self.tx.send(RegionMsg::AddDrop { eid, item, block });
     }
 
-    pub(crate) fn set_furnace_lit(&self, x: i32, y: i32, z: i32, lit: bool) {
-        let _ = self.tx.send(RegionMsg::SetFurnaceLit { x, y, z, lit });
+    // global 分配好 eid 后让属主分片生成下落实体
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_falling_block(
+        &self,
+        eid: i64,
+        x: i32,
+        y: i32,
+        z: i32,
+        id: u8,
+        meta: u8,
+        creative: bool,
+    ) {
+        let _ = self.tx.send(RegionMsg::AddFallingBlock {
+            eid, x, y, z, id, meta, creative,
+        });
+    }
+
+    // global 分配好 eid 后让抛出点分片生成投射物实体
+    pub(crate) fn launch_projectile(
+        &self,
+        eid: i64,
+        kind: crate::entity::projectile::ProjectileKind,
+        position: (f32, f32, f32),
+        direction: (f32, f32, f32),
+        speed: f32,
+    ) {
+        let _ = self.tx.send(RegionMsg::LaunchProjectile {
+            eid, kind, position, direction, speed,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_block_for_test(&self, x: i32, y: i32, z: i32, id: u8) {
+        let _ = self.tx.send(RegionMsg::SetBlockForTest { x, y, z, id });
     }
 
     // 新玩家出生 把本分片已有的掉落物补发给他
@@ -564,11 +703,6 @@ impl RegionHandle {
         });
     }
 
-    // 投递本轮 GC 的可达区块
-    pub(crate) fn gc(&self, live_chunks: HashSet<(i32, i32)>) {
-        let _ = self.tx.send(RegionMsg::Gc { live_chunks });
-    }
-
     // 包投递到属主分片并等它消费完 拿回下行与玩家状态快照
     pub(crate) fn handle_packet(
         &self,
@@ -583,12 +717,29 @@ impl RegionHandle {
             packet: packet.to_vec(),
             gamemode,
             view_distance,
-            reply,
+            reply: Some(reply),
         };
         if self.tx.send(msg).is_err() {
             return PacketResult::empty(&HashMap::new());
         }
         rx.recv().unwrap_or_else(|_| PacketResult::empty(&HashMap::new()))
+    }
+
+    // 异步投递：不等分片回执，分片自己把回包发出去、用事件回写玩家状态
+    pub(crate) fn handle_packet_async(
+        &self,
+        addr: SocketAddr,
+        packet: &[u8],
+        gamemode: u8,
+        view_distance: i32,
+    ) {
+        let _ = self.tx.send(RegionMsg::HandlePacket {
+            addr,
+            packet: packet.to_vec(),
+            gamemode,
+            view_distance,
+            reply: None,
+        });
     }
 
     // 测试里核对玩家归属 生产路径不查
@@ -726,6 +877,7 @@ impl Drop for RegionHandle {
 
 // 每个 region 自己的主循环 消息优先 tick 兜底
 // 消息清空后才推进 tick 保证密集请求下 tick 不会被饿死
+#[allow(clippy::too_many_arguments)]
 fn run(
     mut manager: ChunkManager,
     tx: Sender<RegionMsg>,
@@ -734,18 +886,23 @@ fn run(
     outbound: Arc<Mutex<Vec<RegionOutbound>>>,
     registry: Arc<RegionRegistry>,
     directory: Arc<PlayerDirectory>,
+    player_index: Arc<PlayerIndex>,
     idle_ticks: u64,
     view_distance: i32,
     io: Arc<ChunkIoPool>,
     light: Arc<LightService>,
+    network_sink: Option<tokio::sync::mpsc::Sender<SendCmd>>,
 ) {
     let mut io = IoState {
         pool: io,
         loading: HashSet::new(),
         waiters: HashMap::new(),
         foreign_pending: HashMap::new(),
+        foreign_lit_wait: HashMap::new(),
     };
     let mut ticks: u64 = 0;
+    // 方块物理更新队列 液体/重力方块按到期 tick 逐格处理 只含本分片坐标
+    let mut physics_queue: UpdateQueue = UpdateQueue::default();
     // 连续空闲的 tick 数
     let mut idle_for: u64 = 0;
     // 已提交给光照引擎、还没收到回执的任务数
@@ -753,11 +910,23 @@ fn run(
     let mut light_in_flight: usize = 0;
     // 收到异步落盘请求后 后续 tick 分批把脏块写完
     let mut flush_pending = false;
-    // 最近一轮 GC 标记出来的可达区块 由 global region 统一算
-    let mut gc_chunks: HashSet<(i32, i32)> = HashSet::new();
+    // 本分片方块容器（箱子/熔炉/工作台）的内容与打开关联
+    let mut containers = ContainerRegistry::default();
+    // 玩家当前打开的容器：目标属主分片 + 方块坐标（槽位包据此转发）
+    let mut open_targets: HashMap<SocketAddr, (RegionId, BlockPos)> = HashMap::new();
+    // 别的分片的玩家视野覆盖到本分片时的兴趣区块
+    let mut remote_views: HashMap<SocketAddr, HashSet<(i32, i32)>> = HashMap::new();
+    // 本分片玩家的视野兴趣向各属主分片传播
+    let mut interest = ViewInterest::new();
     let mut players: HashMap<SocketAddr, RegionPlayer> = HashMap::new();
     // 掉落物实体归本分片 物理与拾取判定都在本线程里做
     let mut drops: Vec<ItemDrop> = Vec::new();
+    // 下落方块实体(沙子/砂砾/铁砧) 失去支撑时由 global 分配 eid 后在此生成
+    let mut falling_blocks: Vec<FallingBlock> = Vec::new();
+    // 投射物实体(箭/雪球/蛋/末影珍珠) 由玩家使用物品触发
+    let mut projectiles: Vec<crate::entity::projectile::Projectile> = Vec::new();
+    // 已请求下落但还没回投生成实体的格子 避免重复请求
+    let mut falls_pending: HashSet<(i32, i32, i32)> = HashSet::new();
     let mut next_tick = Instant::now() + REGION_TICK;
     // 分片健康上报窗口 20 拍(1 秒)一次
     const HEALTH_TICKS: u64 = 20;
@@ -780,12 +949,19 @@ fn run(
                         &outbound,
                         &registry,
                         &directory,
+                        &player_index,
                         &tx,
-                        &mut gc_chunks,
+                        &mut remote_views,
                         view_distance,
                         &mut io,
                         &mut flush_pending,
                         &mut light_in_flight,
+                        &mut containers,
+                        &mut open_targets,
+                        &mut physics_queue,
+                        &mut falling_blocks,
+                        &mut falls_pending,
+                        &mut projectiles,
                     ) {
                         stop_drain(&mut manager, &light, &tx, &rx, &mut light_in_flight);
                         return;
@@ -800,12 +976,61 @@ fn run(
             }
         }
 
+        // 消息处理期间攒下的下行先直发 不必等下一拍
+        flush_direct(&outbound, &network_sink, &directory);
+
         let now = Instant::now();
         if now >= next_tick {
             ticks += 1;
             // 本拍开工时间 MSPT 统计到这个 tick 分支末尾
             let tick_start = Instant::now();
+            // 分片自治：视野兴趣直接同步给各属主，存活区块由本分片自己算
+            interest.sync(&players, &registry, &outbound, id);
+            let gc_chunks = live_chunks(&players, &remote_views);
             manager.tick(&gc_chunks);
+            // 方块物理: 处理到期的液体流动 本线程独占读写 结果交给 global 广播
+            // 重力方块单独走 fall_check -> FallRequested -> global 分配 eid -> AddFallingBlock
+            let due = physics_queue.take_due(ticks);
+            if !due.is_empty() {
+                let mut changed: Vec<CellChange> = Vec::new();
+                let mut fall_events: Vec<RegionEvent> = Vec::new();
+                for (x, y, z) in due {
+                    // 失去支撑的重力方块: 请求生成下落实体(去重) 不在这里改方块
+                    if let Some((bid, meta)) = physics::fall_check(&mut manager, x, y, z) {
+                        if falls_pending.insert((x, y, z)) {
+                            fall_events.push(RegionEvent::FallRequested { x, y, z, id: bid, meta });
+                        }
+                    } else {
+                        changed.extend(physics::step(&mut manager, &mut physics_queue, x, y, z, ticks));
+                    }
+                }
+                if !changed.is_empty() {
+                    push_outbound(
+                        &outbound,
+                        RegionOutbound {
+                            to: None,
+                            skip: None,
+                            around: None,
+                            bodies: Vec::new(),
+                            events: vec![RegionEvent::BlockChanged { cells: changed }],
+                            chunks_complete: false,
+                        },
+                    );
+                }
+                if !fall_events.is_empty() {
+                    push_outbound(
+                        &outbound,
+                        RegionOutbound {
+                            to: None,
+                            skip: None,
+                            around: None,
+                            bodies: Vec::new(),
+                            events: fall_events,
+                            chunks_complete: false,
+                        },
+                    );
+                }
+            }
             // 攒下的光照任务交给异步引擎 快照已在 region 线程抓好
             let jobs = manager.take_light_jobs(&tx);
             light_in_flight += jobs.len();
@@ -823,8 +1048,10 @@ fn run(
                 }
             }
             tick_players(&mut manager, &mut players, &outbound, &registry, id, &mut io, &tx);
+            // 饥饿系统: 冷却递减 + 回血/饿死 + 药水效果结算
+            tick_hunger(&mut players, &outbound, ticks);
             // 上一拍排队没来得及挖的 按节流节奏补上
-            drain_digs(&mut manager, &mut players, &outbound, ticks);
+            drain_digs(&mut manager, &mut physics_queue, &mut players, &outbound, &mut containers, ticks);
             tick_drops(
                 &mut manager,
                 &mut drops,
@@ -832,6 +1059,26 @@ fn run(
                 id,
                 &outbound,
                 view_distance,
+            );
+            tick_falling_blocks(
+                &mut manager,
+                &mut physics_queue,
+                &mut falling_blocks,
+                &directory,
+                id,
+                &outbound,
+                view_distance,
+                ticks,
+            );
+            tick_projectiles(&mut manager, &mut projectiles, &outbound, view_distance);
+            // 容器状态归本分片：熔炉烧制、观察者同步、关窗清理都在这里推进
+            tick_containers(&mut containers, &mut manager, &outbound, view_distance);
+            sweep_open_targets(
+                &players,
+                &mut open_targets,
+                &mut containers,
+                &registry,
+                id,
             );
 
             // 没玩家也没实体就累计空闲 到点上报一次让 global region 撤线程
@@ -841,8 +1088,12 @@ fn run(
             if gc_chunks.is_empty()
                 && players.is_empty()
                 && drops.is_empty()
+                && falling_blocks.is_empty()
+                && projectiles.is_empty()
+                && falls_pending.is_empty()
                 && light_in_flight == 0
                 && !manager.has_pending_light()
+                && physics_queue.is_empty()
             {
                 idle_for += 1;
                 if idle_for >= idle_ticks {
@@ -901,6 +1152,8 @@ fn run(
             if next_tick <= now {
                 next_tick = now + REGION_TICK;
             }
+            // 本拍产出在睡到下一拍之前直接推给网络层
+            flush_direct(&outbound, &network_sink, &directory);
         }
 
         let wait = next_tick.saturating_duration_since(Instant::now());
@@ -916,12 +1169,19 @@ fn run(
                         &outbound,
                         &registry,
                         &directory,
+                        &player_index,
                         &tx,
-                        &mut gc_chunks,
+                        &mut remote_views,
                         view_distance,
                         &mut io,
                         &mut flush_pending,
                         &mut light_in_flight,
+                        &mut containers,
+                        &mut open_targets,
+                        &mut physics_queue,
+                        &mut falling_blocks,
+                        &mut falls_pending,
+                        &mut projectiles,
                     ) {
                     stop_drain(&mut manager, &light, &tx, &rx, &mut light_in_flight);
                     return;
@@ -995,6 +1255,7 @@ fn prefetch(
     let (cx, cz) = view.chunk_center;
     let radius = view.radius;
     let mut foreign: HashMap<RegionId, Vec<(i32, i32)>> = HashMap::new();
+    let mut owned = Vec::new();
     for dx in -radius..=radius {
         for dz in -radius..=radius {
             let x = cx + dx;
@@ -1004,14 +1265,24 @@ fn prefetch(
                 continue;
             }
             if manager.owns(x, z) {
-                io.loading.insert((x, z));
-                io.pool.submit(x, z, tx.clone());
+                owned.push((x, z));
             } else {
                 foreign
                     .entry(RegionId::of_chunk(x, z))
                     .or_default()
                     .push((x, z));
             }
+        }
+    }
+    // 加载圈也按由近到远提交：出生区块排在最前，别让角落区块把 IO 池堵住
+    owned.sort_by_key(|&(x, z)| {
+        let dx = (x - cx) as i64;
+        let dz = (z - cz) as i64;
+        dx * dx + dz * dz
+    });
+    for (x, z) in owned {
+        if io.loading.insert((x, z)) {
+            io.pool.submit(x, z, tx.clone());
         }
     }
     // 跨界的一批发一条 Prefetch 给各自属主 属主自己去重是否要加载
@@ -1130,6 +1401,9 @@ fn tick_players(
                 view.pending_foreign += count;
             } else {
                 // 属主分片还没建起来 退回队列 下一轮再投
+                // 同时请 global 按需重建属主：视野边缘的分片没有玩家，
+                // 会在装饰/生成较慢时先空闲回收，光靠 ensure_view_regions
+                // 不会再建回来，跨界区块就会永远卡在队列里。
                 warn!(
                     region_x = id.x,
                     region_z = id.z,
@@ -1137,14 +1411,30 @@ fn tick_players(
                     owner_z = owner.z,
                     "跨界区块的属主分片不可用 已退回队列"
                 );
+                push_outbound(
+                    outbound,
+                    RegionOutbound {
+                        to: None,
+                        skip: None,
+                        around: None,
+                        bodies: Vec::new(),
+                        events: vec![RegionEvent::EnsureRegion { region: owner }],
+                        chunks_complete: false,
+                    },
+                );
                 for pos in chunks {
                     view.pending_chunks.push_back(pos);
                 }
             }
         }
 
+        let spawn_center = view.chunk_center;
         let mut bodies = Vec::with_capacity(owned.len());
+        let mut spawn_now = false;
         if !owned.is_empty() {
+            // 出生点所在区块一发出就让玩家落地，不再等整个视野队列排空。
+            // 视距大时首次生成/光照可能超过客户端加载超时，剩余区块继续流式下发。
+            spawn_now = player.state.spawn_pending && owned.contains(&spawn_center);
             let payloads = manager.payloads(&owned);
             for ((chunk_x, chunk_z), data) in owned.into_iter().zip(payloads) {
                 bodies.push(
@@ -1158,6 +1448,10 @@ fn tick_players(
                 );
             }
         }
+        if spawn_now {
+            player.state.spawn_pending = false;
+            player.state.spawned = true;
+        }
 
         let mut buffer = outbound.lock().unwrap_or_else(|e| e.into_inner());
         buffer.push(RegionOutbound {
@@ -1166,7 +1460,7 @@ fn tick_players(
             around: None,
             bodies,
             events: Vec::new(),
-            chunks_complete: false,
+            chunks_complete: spawn_now,
         });
     }
 }
@@ -1312,6 +1606,301 @@ fn tick_drops(
     );
 }
 
+// 下落方块实体逐 tick 驱动: 重力/落地固化/砸伤/移动同步
+// 与掉落物一样实体权威在本线程, global 只广播下行包
+#[allow(clippy::too_many_arguments)]
+fn tick_falling_blocks(
+    manager: &mut ChunkManager,
+    physics_queue: &mut UpdateQueue,
+    falling: &mut Vec<FallingBlock>,
+    directory: &Arc<PlayerDirectory>,
+    id: RegionId,
+    outbound: &Arc<Mutex<Vec<RegionOutbound>>>,
+    view_distance: i32,
+    now: u64,
+) {
+    if falling.is_empty() {
+        return;
+    }
+
+    // 批量查脚下方块 避免每实体一次跨线程往返
+    let mut probes = Vec::with_capacity(falling.len() * 2);
+    for block in falling.iter() {
+        probes.extend_from_slice(&block.probe_columns());
+    }
+    let blocks = manager.blocks(&probes);
+
+    let players_snapshot = directory.spawned();
+    let mut landed: Vec<FallingBlock> = Vec::new();
+    let mut moves: Vec<Bytes> = Vec::new();
+    let mut damages: Vec<RegionEvent> = Vec::new();
+    let mut changes: Vec<CellChange> = Vec::new();
+    let mut drop_events: Vec<RegionEvent> = Vec::new();
+
+    for (index, block) in falling.iter_mut().enumerate() {
+        let below = blocks[index * 2];
+        let ground = blocks[index * 2 + 1];
+        let was_falling = block.velocity.1 < 0.0;
+
+        if let Some((bx, by, bz)) = block.step(below, ground) {
+            // 哨兵(-1,-1,-1): 落入虚空 只移除实体
+            if bx < 0 {
+                landed.push(block.clone());
+                continue;
+            }
+            // 落地: 目标格必须是可替换的(空气/液体/植物) 否则方块被挤掉
+            let target = manager.block(bx, by, bz);
+            let can_place = target == crate::level::generator::blocks::AIR
+                || crate::level::generator::blocks::is_overridable(target)
+                || crate::level::physics::is_liquid(target);
+            if can_place && by >= 0 {
+                manager.set_block_meta(bx, by, bz, block.block_id, block.block_data);
+                changes.push(CellChange { x: bx, y: by, z: bz, id: block.block_id, meta: block.block_data });
+                // 落地唤醒四邻 液体被替换后要重新流动
+                physics::on_placed(manager, physics_queue, bx, by, bz, block.block_id, now);
+            } else if !block.creative && block.block_id != crate::level::generator::blocks::AIR {
+                // 原版 FallingBlock::normalTick: tryToPlace 失败且非创造 -> spawnAtLocation(id, 1)
+                // 目标格被占(如落到另一块重力方块上)时 方块变成掉落物 而不是凭空消失
+                // region 线程不能自己分配 eid 交给 global 回投 AddDrop
+                drop_events.push(RegionEvent::FallingBlockDropped {
+                    x: bx,
+                    y: by,
+                    z: bz,
+                    id: block.block_id,
+                    meta: block.block_data,
+                    creative: block.creative,
+                });
+            }
+            // 砸落伤害: 下落中撞到玩家 或玩家正好站在落点格
+            if was_falling {
+                for (addr, state) in players_snapshot.iter() {
+                    if block.hits_player(state.position) {
+                        // 每格最多 2 点 铁砧 40 封顶 这里统一给 2
+                        damages.push(RegionEvent::DamagePlayer { addr: *addr, damage: 2 });
+                        break;
+                    }
+                }
+            }
+            landed.push(block.clone());
+        } else {
+            // 仍在下落 每 tick 同步位置给客户端(移动包)
+            moves.push(
+                MoveEntityPacket {
+                    entries: vec![crate::network::protocol::move_entity::MoveEntityEntry {
+                        eid: block.eid,
+                        position: block.position,
+                        yaw: 0.0,
+                        head_yaw: 0.0,
+                        pitch: 0.0,
+                    }],
+                }
+                .encode(),
+            );
+        }
+    }
+
+    // 移除已落地的实体 广播 RemoveEntity
+    for block in &landed {
+        falling.retain(|f| f.eid != block.eid);
+    }
+    let mut all_bodies = Vec::new();
+    all_bodies.extend(moves);
+    for block in &landed {
+        all_bodies.push(block.remove_packet());
+    }
+    if !all_bodies.is_empty() {
+        // 用第一个实体的位置做广播中心(SendDrops 同理 实体通常聚在一起)
+        let center = landed.first().map(|b| b.position).unwrap_or((0.0, 0.0, 0.0));
+        push_outbound(
+            outbound,
+            RegionOutbound {
+                to: None,
+                skip: None,
+                around: Some((center, view_radius_blocks(view_distance))),
+                bodies: all_bodies,
+                events: Vec::new(),
+                chunks_complete: false,
+            },
+        );
+    }
+    if !changes.is_empty() {
+        push_outbound(
+            outbound,
+            RegionOutbound {
+                to: None, skip: None, around: None,
+                bodies: Vec::new(),
+                events: vec![RegionEvent::BlockChanged { cells: changes }],
+                chunks_complete: false,
+            },
+        );
+    }
+    if !damages.is_empty() {
+        push_outbound(
+            outbound,
+            RegionOutbound {
+                to: None, skip: None, around: None,
+                bodies: Vec::new(),
+                events: damages,
+                chunks_complete: false,
+            },
+        );
+    }
+    if !drop_events.is_empty() {
+        push_outbound(
+            outbound,
+            RegionOutbound {
+                to: None, skip: None, around: None,
+                bodies: Vec::new(),
+                events: drop_events,
+                chunks_complete: false,
+            },
+        );
+    }
+    let _ = id;
+}
+
+// 投射物每拍物理: 推进 + 撞地移除 + MoveEntity 同步
+fn tick_projectiles(
+    manager: &mut ChunkManager,
+    projectiles: &mut Vec<crate::entity::projectile::Projectile>,
+    outbound: &Arc<Mutex<Vec<RegionOutbound>>>,
+    view_distance: i32,
+) {
+    if projectiles.is_empty() {
+        return;
+    }
+    let mut bodies = Vec::new();
+    let mut done = Vec::new();
+    for p in projectiles.iter_mut() {
+        // 查脚下地面顶面: 从当前位置向下找第一个非 free 方块
+        let bx = p.position.0.floor() as i32;
+        let bz = p.position.2.floor() as i32;
+        let feet = p.position.1 - 0.1;
+        let mut ground_top: Option<f32> = None;
+        let start_y = feet.floor() as i32;
+        for y in (0..=start_y.min(255)).rev() {
+            if manager.owns(bx >> 4, bz >> 4) && !crate::entity::falling_block::is_free(manager.block(bx, y, bz)) {
+                ground_top = Some((y + 1) as f32);
+                break;
+            }
+        }
+        if p.step(ground_top) {
+            done.push(p.eid);
+            bodies.push(p.remove_packet());
+        } else {
+            bodies.push(p.move_packet());
+        }
+    }
+    for eid in done {
+        projectiles.retain(|p| p.eid != eid);
+    }
+    if !bodies.is_empty() {
+        let center = projectiles.first().map(|p| p.position).unwrap_or((0.0, 5.0, 0.0));
+        push_outbound(outbound, RegionOutbound {
+            to: None, skip: None,
+            around: Some((center, view_radius_blocks(view_distance))),
+            bodies, events: Vec::new(), chunks_complete: false,
+        });
+    }
+}
+
+// 饥饿系统每拍推进: 吃冷却递减 + 每 80 tick 回血/饿死 + 疲劳衰减
+// 与 ITX Player::onUpdate / 原版 HungerAttributeDelegate 对齐 玩家状态在本线程是权威
+fn tick_hunger(
+    players: &mut HashMap<SocketAddr, crate::entity::RegionPlayer>,
+    outbound: &Arc<Mutex<Vec<RegionOutbound>>>,
+    ticks: u64,
+) {
+    for (addr, player) in players.iter_mut() {
+        let state = &mut player.state;
+        if !state.spawned {
+            continue;
+        }
+        if state.eat_cooldown > 0 {
+            state.eat_cooldown -= 1;
+        }
+
+        // 药水效果结算: 再生/中毒/饱和/饥饿 每 tick 推进 到期发移除包
+        let mut changed = false;
+        if !state.effects.is_empty() {
+            state.effect_tick = state.effect_tick.wrapping_add(1);
+            let (hp, hunger, effect_packets) = crate::entity::effect::tick_effects(
+                &mut state.effects,
+                state.health,
+                state.hunger,
+                state.effect_tick,
+            );
+            if hp != state.health || (hunger - state.hunger).abs() > f32::EPSILON {
+                changed = true;
+                state.health = hp;
+                state.hunger = hunger;
+            }
+            if !effect_packets.is_empty() {
+                let mut bodies: Vec<bytes::Bytes> = vec![crate::item::behavior::hunger_attributes(state)];
+                for (id, duration, remove) in effect_packets {
+                    let pkt = if remove {
+                        crate::network::protocol::mob_effect::MobEffectPacket::remove(state.eid, id)
+                    } else {
+                        crate::network::protocol::mob_effect::MobEffectPacket::add(
+                            state.eid, id, 0, duration,
+                        )
+                    };
+                    bodies.push(pkt.encode());
+                }
+                push_outbound(outbound, RegionOutbound {
+                    to: Some(*addr), skip: None, around: None,
+                    bodies, events: Vec::new(), chunks_complete: false,
+                });
+            }
+        }
+
+        // 创造模式不饿不回血
+        if state.gamemode & crate::network::GAMEMODE_CREATIVE != 0 {
+            continue;
+        }
+
+        // 每 80 tick 触发一次回血/饿死 (原版 HEALTH_TICK_COUNT=80)
+        if ticks % crate::item::food::HEALTH_TICK_COUNT as u64 == 0 {
+            let (hunger, saturation, health, exhaustion) = crate::item::behavior::food_tick(
+                state.hunger,
+                state.saturation,
+                state.health,
+                state.exhaustion,
+                state.difficulty,
+            );
+            if (hunger - state.hunger).abs() > f32::EPSILON
+                || (saturation - state.saturation).abs() > f32::EPSILON
+                || health != state.health
+            {
+                changed = true;
+                state.hunger = hunger;
+                state.saturation = saturation;
+                state.exhaustion = exhaustion;
+                state.health = health;
+            }
+        }
+
+        if changed {
+            // 血量变化下发 SetHealth 饥饿条下发属性包
+            let mut bodies = vec![crate::item::behavior::hunger_attributes(state)];
+            bodies.push(
+                crate::network::protocol::entity_event::SetHealthPacket { health: state.health }.encode(),
+            );
+            push_outbound(
+                outbound,
+                RegionOutbound {
+                    to: Some(*addr),
+                    skip: None,
+                    around: None,
+                    bodies,
+                    events: Vec::new(),
+                    chunks_complete: false,
+                },
+            );
+        }
+    }
+}
+
 // 视距换算成可见半径 视野是按区块给的 广播按区块换算成格
 fn view_radius_blocks(view_distance: i32) -> f32 {
     (view_distance * 16) as f32
@@ -1343,18 +1932,141 @@ enum DigAdmit {
 }
 
 // 真正挖一格 连带拆门并推回执给 global
-fn dig_block(
+// 本分片的熔炉每 tick 推进烧制；槽位变化直接推给观察者，
+// 点燃/熄火改本地方块 id 61/62 并广播给视野内玩家
+fn tick_containers(
+    containers: &mut ContainerRegistry,
     manager: &mut ChunkManager,
     outbound: &Arc<Mutex<Vec<RegionOutbound>>>,
+    view_distance: i32,
+) {
+    use crate::item::containers::{SlotChange, slot_packet};
+    use crate::level::generator::blocks::{BURNING_FURNACE, FURNACE};
+
+    let crafting = crate::item::inventory::CraftingManager::new();
+    let positions: Vec<BlockPos> = containers
+        .blocks
+        .iter()
+        .filter(|(_, state)| state.kind == KIND_FURNACE)
+        .map(|(pos, _)| *pos)
+        .collect();
+
+    for pos in positions {
+        let viewers = containers.viewers(pos);
+        let Some(state) = containers.blocks.get_mut(&pos) else {
+            continue;
+        };
+        let changes = state.tick(&crafting);
+        let window_id = state.window_id;
+        let meta = state.meta;
+
+        for change in changes {
+            let (slot, item) = match change {
+                SlotChange::Smelting(item) => (0, Some(item)),
+                SlotChange::Fuel(item) => (1, Some(item)),
+                SlotChange::Result(item) => (2, Some(item)),
+                SlotChange::Lit(lit) => {
+                    let id = if lit { BURNING_FURNACE } else { FURNACE };
+                    manager.set_block_meta(pos.0, pos.1, pos.2, id, meta);
+                    let body = UpdateBlockPacket::single(pos.0, pos.1, pos.2, id, meta).encode();
+                    push_outbound(
+                        outbound,
+                        RegionOutbound {
+                            to: None,
+                            skip: None,
+                            around: Some((
+                                (pos.0 as f32, pos.1 as f32, pos.2 as f32),
+                                view_radius_blocks(view_distance),
+                            )),
+                            bodies: vec![body],
+                            events: Vec::new(),
+                            chunks_complete: false,
+                        },
+                    );
+                    continue;
+                }
+            };
+            let clean = item.filter(|i| i.id > 0 && i.count > 0);
+            let packet = slot_packet(window_id, slot, clean).encode();
+            for viewer in &viewers {
+                push_outbound(
+                    outbound,
+                    RegionOutbound {
+                        to: Some(*viewer),
+                        skip: None,
+                        around: None,
+                        bodies: vec![packet.clone()],
+                        events: Vec::new(),
+                        chunks_complete: false,
+                    },
+                );
+            }
+        }
+    }
+}
+
+// 玩家已经离开本分片：通知容器属主解除打开关联，避免残留窗口
+fn sweep_open_targets(
+    players: &HashMap<SocketAddr, RegionPlayer>,
+    open_targets: &mut HashMap<SocketAddr, (RegionId, BlockPos)>,
+    containers: &mut ContainerRegistry,
+    registry: &Arc<RegionRegistry>,
+    id: RegionId,
+) {
+    let stale: Vec<SocketAddr> = open_targets
+        .keys()
+        .filter(|addr| !players.contains_key(addr))
+        .copied()
+        .collect();
+    for addr in stale {
+        let Some((owner, _)) = open_targets.remove(&addr) else {
+            continue;
+        };
+        if owner == id {
+            containers.close(addr);
+        } else if let Some(target) = registry.lookup(owner) {
+            let _ = target.send(RegionMsg::ContainerCloseFor { addr });
+        }
+    }
+}
+
+fn dig_block(
+    manager: &mut ChunkManager,
+    physics_queue: &mut UpdateQueue,
+    outbound: &Arc<Mutex<Vec<RegionOutbound>>>,
+    containers: &mut ContainerRegistry,
     addr: SocketAddr,
     x: i32,
     y: i32,
     z: i32,
+    now: u64,
 ) {
     // id/meta 要在挖之前读 挖掉之后就是空气了
     let id = manager.block(x, y, z);
     let meta = manager.meta(x, y, z);
     let broken = manager.break_block(x, y, z);
+    // 挖掉后唤醒邻居 让重力方块下落/液体回缩
+    if broken.is_some() {
+        physics::on_broken(manager, physics_queue, x, y, z, now);
+    }
+    // 容器方块被挖掉：内容随方块消失，打开过的玩家补一条关窗
+    if broken.is_some()
+        && let Some(window_id) = containers.blocks.get(&(x, y, z)).map(|state| state.window_id)
+    {
+        for viewer in containers.remove((x, y, z)) {
+            push_outbound(
+                outbound,
+                RegionOutbound {
+                    to: Some(viewer),
+                    skip: None,
+                    around: None,
+                    bodies: vec![ContainerClosePacket { window_id }.encode()],
+                    events: Vec::new(),
+                    chunks_complete: false,
+                },
+            );
+        }
+    }
     // 门是两格 拆一半另一半也要拆 不然会留下悬空门
     let paired = if broken.is_some() && crate::level::generator::blocks::is_door(id) {
         paired_door(manager, x, y, z, id, meta)
@@ -1399,8 +2111,10 @@ fn push_block_broken(
 // 一次最多补一格 保持和"当场受理"完全一样的速度上限
 fn drain_digs(
     manager: &mut ChunkManager,
+    physics_queue: &mut UpdateQueue,
     players: &mut HashMap<SocketAddr, RegionPlayer>,
     outbound: &Arc<Mutex<Vec<RegionOutbound>>>,
+    containers: &mut ContainerRegistry,
     ticks: u64,
 ) {
     for (addr, player) in players.iter_mut() {
@@ -1409,7 +2123,7 @@ fn drain_digs(
                 break;
             };
             player.next_dig_tick = ticks + MIN_DIG_TICKS;
-            dig_block(manager, outbound, *addr, x, y, z);
+            dig_block(manager, physics_queue, outbound, containers, *addr, x, y, z, ticks);
         }
     }
 }
@@ -1433,15 +2147,152 @@ fn paired_door(
     Some((x, other_y, z, id, other_meta))
 }
 
-fn placeable(manager: &mut ChunkManager, x: i32, y: i32, z: i32) -> bool {
-    if !(0..crate::level::format::chunk::CHUNK_HEIGHT as i32).contains(&y) {
-        return false;
+// 放置合法性统一走方块物理模块: 普通方块看目标格是否被占 植物还要看基底
+// 这样"高草上叠高草"这类不可能的放置会被拒绝
+fn placeable(manager: &mut ChunkManager, x: i32, y: i32, z: i32, placing_id: u8) -> bool {
+    physics::can_place(manager, x, y, z, placing_id)
+}
+
+// 本分片玩家的视野按属主分片分组，作为各分片要保留的区块兴趣集。
+// 只在视野中心/半径变化或上次投递失败时重算，避免每拍扫整圈。
+struct ViewInterest {
+    // 玩家 -> (区块 x, 区块 z, 半径)
+    last: HashMap<SocketAddr, (i32, i32, i32)>,
+    // 已成功投递给某个属主分片的兴趣集合
+    sent: HashMap<(SocketAddr, RegionId), HashSet<(i32, i32)>>,
+    // 上次有投递失败（属主还没建起来），下一拍重试
+    retry: bool,
+    // 心跳：每秒重发一次全量兴趣，属主分片重建后也能恢复
+    heartbeat: u32,
+}
+
+impl ViewInterest {
+    fn new() -> Self {
+        Self {
+            last: HashMap::new(),
+            sent: HashMap::new(),
+            retry: false,
+            heartbeat: 0,
+        }
     }
-    if !manager.owns(x >> 4, z >> 4) {
-        return false;
+
+    fn sync(
+        &mut self,
+        players: &HashMap<SocketAddr, RegionPlayer>,
+        registry: &Arc<RegionRegistry>,
+        outbox: &Arc<Mutex<Vec<RegionOutbound>>>,
+        id: RegionId,
+    ) {
+        self.heartbeat = self.heartbeat.wrapping_add(1);
+        // 秒级心跳强制重发，属主分片重建后能恢复丢失的兴趣
+        let force = self.heartbeat.is_multiple_of(20);
+        let mut dirty = self.retry || force;
+        for (addr, player) in players {
+            let view = &player.view;
+            let key = (view.chunk_center.0, view.chunk_center.1, view.radius);
+            if self.last.get(addr).copied() != Some(key) {
+                self.last.insert(*addr, key);
+                dirty = true;
+            }
+        }
+        // 离开/转移的玩家要从兴趣表里摘掉 否则旧属主会一直保留区块
+        let before = self.last.len();
+        self.last.retain(|addr, _| players.contains_key(addr));
+        if self.last.len() != before {
+            dirty = true;
+        }
+        if !dirty {
+            return;
+        }
+
+        let mut desired: HashMap<(SocketAddr, RegionId), HashSet<(i32, i32)>> = HashMap::new();
+        for (addr, player) in players {
+            let (cx, cz) = player.view.chunk_center;
+            let r = player.view.radius;
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    let chunk = (cx + dx, cz + dz);
+                    let owner = RegionId::of_chunk(chunk.0, chunk.1);
+                    if owner == id {
+                        continue;
+                    }
+                    desired.entry((*addr, owner)).or_default().insert(chunk);
+                }
+            }
+        }
+
+        // 已经发过、现在不需要的兴趣：发空集让属主删掉
+        let stale: Vec<(SocketAddr, RegionId)> = self
+            .sent
+            .keys()
+            .filter(|key| !desired.contains_key(*key))
+            .copied()
+            .collect();
+        for key in stale {
+            if let Some(target) = registry.lookup(key.1) {
+                let _ = target.send(RegionMsg::ViewInterest {
+                    player: key.0,
+                    chunks: Vec::new(),
+                });
+            }
+            self.sent.remove(&key);
+        }
+
+        let mut retry = false;
+        for (key, chunks) in desired {
+            if !force && self.sent.get(&key) == Some(&chunks) {
+                continue;
+            }
+            let sent = match registry.lookup(key.1) {
+                Some(target) => target
+                    .send(RegionMsg::ViewInterest {
+                        player: key.0,
+                        chunks: chunks.iter().copied().collect(),
+                    })
+                    .is_ok(),
+                None => false,
+            };
+            if sent {
+                self.sent.insert(key, chunks);
+            } else {
+                // 属主分片还没建起来：请 global 重建，下一拍重试
+                retry = true;
+                push_outbound(
+                    outbox,
+                    RegionOutbound {
+                        to: None,
+                        skip: None,
+                        around: None,
+                        bodies: Vec::new(),
+                        events: vec![RegionEvent::EnsureRegion { region: key.1 }],
+                        chunks_complete: false,
+                    },
+                );
+            }
+        }
+        self.retry = retry;
     }
-    let id = manager.block(x, y, z);
-    id == 0 || crate::level::generator::blocks::is_overridable(id)
+}
+
+// 本分片要保留的区块：本地玩家视野 ∪ 远端玩家在本分片的兴趣
+fn live_chunks(
+    players: &HashMap<SocketAddr, RegionPlayer>,
+    remote_views: &HashMap<SocketAddr, HashSet<(i32, i32)>>,
+) -> HashSet<(i32, i32)> {
+    let mut live = HashSet::new();
+    for player in players.values() {
+        let (cx, cz) = player.view.chunk_center;
+        let r = player.view.radius;
+        for dx in -r..=r {
+            for dz in -r..=r {
+                live.insert((cx + dx, cz + dz));
+            }
+        }
+    }
+    for chunks in remote_views.values() {
+        live.extend(chunks.iter().copied());
+    }
+    live
 }
 
 fn push_outbound(buffer: &Arc<Mutex<Vec<RegionOutbound>>>, item: RegionOutbound) {
@@ -1449,7 +2300,64 @@ fn push_outbound(buffer: &Arc<Mutex<Vec<RegionOutbound>>>, item: RegionOutbound)
     buffer.push(item);
 }
 
+// 生产路径：region 直接把已编码的下行投给 RakNet 写通道。
+// 广播用玩家目录快照在本分片展开，global tick 不再按玩家数逐条复制。
+// 没注入 sink（测试）时保持原样，由 outbound 队列交给调用方断言。
+fn flush_direct(
+    buffer: &Arc<Mutex<Vec<RegionOutbound>>>,
+    sink: &Option<tokio::sync::mpsc::Sender<SendCmd>>,
+    directory: &Arc<PlayerDirectory>,
+) {
+    let Some(sink) = sink else {
+        return;
+    };
+    let items = {
+        let mut buffer = buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if buffer.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *buffer)
+    };
+    let mut events = Vec::new();
+    for mut item in items {
+        if !item.bodies.is_empty() {
+            let bodies = std::mem::take(&mut item.bodies);
+            match item.to {
+                Some(addr) => {
+                    let _ = sink.try_send(SendCmd::GamePackets { addr, bodies });
+                }
+                None => {
+                    let viewers = match item.around {
+                        Some((center, radius)) => directory.nearby(center, radius),
+                        None => directory.spawned(),
+                    };
+                    for (addr, _) in viewers {
+                        if Some(addr) == item.skip {
+                            continue;
+                        }
+                        let _ = sink.try_send(SendCmd::GamePackets {
+                            addr,
+                            bodies: bodies.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        // 事件与出生状态仍要回 global region 结算
+        if !item.events.is_empty() || item.chunks_complete {
+            events.push(item);
+        }
+    }
+    if !events.is_empty() {
+        buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(events);
+    }
+}
+
 // 返回 false 表示收到停机消息
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     manager: &mut ChunkManager,
     players: &mut HashMap<SocketAddr, RegionPlayer>,
@@ -1460,12 +2368,19 @@ fn dispatch(
     outbound: &Arc<Mutex<Vec<RegionOutbound>>>,
     registry: &Arc<RegionRegistry>,
     directory: &Arc<PlayerDirectory>,
+    player_index: &Arc<PlayerIndex>,
     tx: &Sender<RegionMsg>,
-    gc_chunks: &mut HashSet<(i32, i32)>,
+    remote_views: &mut HashMap<SocketAddr, HashSet<(i32, i32)>>,
     view_distance: i32,
     io: &mut IoState,
     flush_pending: &mut bool,
     light_in_flight: &mut usize,
+    containers: &mut ContainerRegistry,
+    open_targets: &mut HashMap<SocketAddr, (RegionId, BlockPos)>,
+    physics_queue: &mut UpdateQueue,
+    falling_blocks: &mut Vec<FallingBlock>,
+    falls_pending: &mut HashSet<(i32, i32, i32)>,
+    projectiles: &mut Vec<crate::entity::projectile::Projectile>,
 ) -> bool {
     match msg {
         RegionMsg::GetBlock { x, y, z, reply } => {
@@ -1541,24 +2456,34 @@ fn dispatch(
             };
             for (chunk_x, chunk_z) in chunks {
                 if manager.is_cached(chunk_x, chunk_z) {
-                    let data = manager.payload(chunk_x, chunk_z);
-                    let body = FullChunkDataPacket {
-                        chunk_x,
-                        chunk_z,
-                        order: ORDER_COLUMNS,
-                        data,
+                    if manager.is_lit(chunk_x, chunk_z) {
+                        let data = manager.payload(chunk_x, chunk_z);
+                        let body = FullChunkDataPacket {
+                            chunk_x,
+                            chunk_z,
+                            order: ORDER_COLUMNS,
+                            data,
+                        }
+                        .encode();
+                        let mut buffer = outbound.lock().unwrap_or_else(|e| e.into_inner());
+                        buffer.push(RegionOutbound {
+                            to: Some(addr),
+                            skip: None,
+                            around: None,
+                            bodies: vec![body],
+                            events: Vec::new(),
+                            chunks_complete: false,
+                        });
+                        pending.remaining -= 1;
+                    } else {
+                        // 刚生成/还没算光照：全暗 payload 客户端会当空气不渲染。
+                        // 补排光照任务并挂起，等 LightDone 回 writes 后再下发结算。
+                        manager.prepare_for_light(chunk_x, chunk_z);
+                        io.foreign_lit_wait
+                            .entry((chunk_x, chunk_z))
+                            .or_default()
+                            .push((addr, ack));
                     }
-                    .encode();
-                    let mut buffer = outbound.lock().unwrap_or_else(|e| e.into_inner());
-                    buffer.push(RegionOutbound {
-                        to: Some(addr),
-                        skip: None,
-                        around: None,
-                        bodies: vec![body],
-                        events: Vec::new(),
-                        chunks_complete: false,
-                    });
-                    pending.remaining -= 1;
                 } else {
                     io.request(chunk_x, chunk_z, Waiter::Foreign { addr }, tx);
                 }
@@ -1588,36 +2513,39 @@ fn dispatch(
                             }
                         }
                         Waiter::Foreign { addr } => {
-                            let data = manager.payload(x, z);
-                            let body = FullChunkDataPacket {
-                                chunk_x: x,
-                                chunk_z: z,
-                                order: ORDER_COLUMNS,
-                                data,
-                            }
-                            .encode();
-                            let mut buffer =
-                                outbound.lock().unwrap_or_else(|e| e.into_inner());
-                            buffer.push(RegionOutbound {
-                                to: Some(addr),
-                                skip: None,
-                                around: None,
-                                bodies: vec![body],
-                                events: Vec::new(),
-                                chunks_complete: false,
-                            });
-                            if let Some(fp) = io.foreign_pending.get_mut(&addr) {
-                                fp.remaining -= 1;
-                                if fp.remaining == 0 {
-                                    let (ack, total) = (fp.ack, fp.total);
-                                    io.foreign_pending.remove(&addr);
-                                    if let Some(t) = registry.lookup(ack) {
-                                        let _ = t.send(RegionMsg::ForeignDone {
-                                            addr,
-                                            count: total,
-                                        });
-                                    }
+                            if manager.is_lit(x, z) {
+                                let data = manager.payload(x, z);
+                                let body = FullChunkDataPacket {
+                                    chunk_x: x,
+                                    chunk_z: z,
+                                    order: ORDER_COLUMNS,
+                                    data,
                                 }
+                                .encode();
+                                let mut buffer =
+                                    outbound.lock().unwrap_or_else(|e| e.into_inner());
+                                buffer.push(RegionOutbound {
+                                    to: Some(addr),
+                                    skip: None,
+                                    around: None,
+                                    bodies: vec![body],
+                                    events: Vec::new(),
+                                    chunks_complete: false,
+                                });
+                                io.settle_foreign(addr, registry);
+                            } else {
+                                // 读盘回来的是新生成区块 lit=false、天空光全暗，
+                                // 直接下发同样会空白。补排光照并挂起等回执。
+                                manager.prepare_for_light(x, z);
+                                let ack = io
+                                    .foreign_pending
+                                    .get(&addr)
+                                    .map(|fp| fp.ack)
+                                    .unwrap_or(id);
+                                io.foreign_lit_wait
+                                    .entry((x, z))
+                                    .or_default()
+                                    .push((addr, ack));
                             }
                         }
                     }
@@ -1667,55 +2595,89 @@ fn dispatch(
                 chunks_complete: false,
             });
         }
-        // 熔炉点燃/熄火 保留朝向 meta 广播由 global 那边的 SlotChange::Lit 负责
-        RegionMsg::SetFurnaceLit { x, y, z, lit } => {
-            let current = manager.block(x, y, z);
-            if current != crate::level::generator::blocks::FURNACE
-                && current != crate::level::generator::blocks::BURNING_FURNACE
-            {
-                return true;
-            }
-            let id = if lit {
-                crate::level::generator::blocks::BURNING_FURNACE
-            } else {
-                crate::level::generator::blocks::FURNACE
-            };
-            if current != id {
-                let meta = manager.meta(x, y, z);
-                manager.set_block_meta(x, y, z, id, meta);
-            }
-        }
-        // 点了容器方块 判定窗口类型并回事件 非容器静默
+        // 点了容器方块：容器状态归本分片，直接开窗下发内容
         RegionMsg::OpenContainerFor { addr, x, y, z } => {
             let id = manager.block(x, y, z) as i16;
-            let (kind, slots) = match id {
+            let kind = match id {
                 // Nukkit InventoryType.WORKBENCH 10 格 = 9 合成 + 1 结果
-                crate::item::ids::WORKBENCH => (1u8, 10u16),
+                crate::item::ids::WORKBENCH => KIND_WORKBENCH,
                 // 燃烧中的熔炉(62)也要能打开 用的是同一个容器
-                crate::item::ids::FURNACE | 62 => (2u8, 3u16),
-                crate::item::ids::CHEST => (0u8, 27u16),
-                crate::item::ids::TRAPPED_CHEST => (0u8, 27u16),
+                crate::item::ids::FURNACE | 62 => KIND_FURNACE,
+                crate::item::ids::CHEST => crate::item::containers::KIND_CHEST,
+                crate::item::ids::TRAPPED_CHEST => crate::item::containers::KIND_CHEST,
                 _ => return true,
             };
             let meta = manager.meta(x, y, z);
-            let mut buffer = outbound.lock().unwrap_or_else(|e| e.into_inner());
-            buffer.push(RegionOutbound {
-                to: None,
-                skip: None,
-                around: None,
-                bodies: Vec::new(),
-                events: vec![RegionEvent::ContainerOpen {
-                    addr,
-                    window_id: 1,
-                    kind,
-                    slots,
-                    x,
-                    y,
-                    z,
-                    meta,
-                }],
-                chunks_complete: false,
-            });
+            let (state, already) = containers.open(addr, (x, y, z), kind, meta);
+            let window_id = state.window_id;
+            let mut bodies = Vec::new();
+            if !already {
+                bodies.push(
+                    ContainerOpenPacket {
+                        window_id,
+                        kind,
+                        slots: state.slots.len() as u16,
+                        x,
+                        y,
+                        z,
+                        entity_id: -1,
+                    }
+                    .encode(),
+                );
+            }
+            bodies.push(
+                ContainerSetContentPacket {
+                    window_id,
+                    slots: state.slots.clone(),
+                    hotbar: Vec::new(),
+                }
+                .encode(),
+            );
+            push_outbound(
+                outbound,
+                RegionOutbound {
+                    to: Some(addr),
+                    skip: None,
+                    around: None,
+                    bodies,
+                    events: Vec::new(),
+                    chunks_complete: false,
+                },
+            );
+        }
+        // 玩家所在分片转发的槽位变更：本分片是方块属主，落地并同步其他观察者
+        RegionMsg::ContainerSlotFor { addr, slot, item } => {
+            let Some(pos) = containers.pos_of(addr) else {
+                return true;
+            };
+            let changed = containers
+                .blocks
+                .get_mut(&pos)
+                .is_some_and(|state| state.set(slot, item));
+            if !changed {
+                return true;
+            }
+            let window_id = containers.blocks[&pos].window_id;
+            let packet = crate::item::containers::slot_packet(window_id, slot, item).encode();
+            for viewer in containers.viewers(pos) {
+                if viewer == addr {
+                    continue;
+                }
+                push_outbound(
+                    outbound,
+                    RegionOutbound {
+                        to: Some(viewer),
+                        skip: None,
+                        around: None,
+                        bodies: vec![packet.clone()],
+                        events: Vec::new(),
+                        chunks_complete: false,
+                    },
+                );
+            }
+        }
+        RegionMsg::ContainerCloseFor { addr } => {
+            containers.close(addr);
         }
         // 网络层请求挖方块 挖完把结果作为事件交回去
         // 超速请求不直接拒: 客户端本地已经把方块删了 拒绝就是回弹
@@ -1737,13 +2699,29 @@ fn dispatch(
                 }
             };
             match admit {
-                DigAdmit::Now => dig_block(manager, &outbound, addr, x, y, z),
+                DigAdmit::Now => {
+                    let before = manager.block(x, y, z);
+                    dig_block(manager, physics_queue, outbound, containers, addr, x, y, z, ticks);
+                    // 生存模式挖掉方块后消耗手持工具 1 点耐久 损坏同步背包
+                    if let Some(player) = players.get_mut(&addr)
+                        && before != 0 && manager.block(x, y, z) == 0
+                        && player.state.gamemode & crate::network::GAMEMODE_CREATIVE == 0
+                        && player.state.held_item().is_some_and(|it| crate::item::tools::max_durability(it.id).is_some())
+                    {
+                        player.state.damage_held_tool();
+                        push_outbound(outbound, RegionOutbound {
+                            to: Some(addr), skip: None, around: None,
+                            bodies: vec![player.state.inventory_packet().encode()],
+                            events: Vec::new(), chunks_complete: false,
+                        });
+                    }
+                }
                 DigAdmit::Queued => {}
                 // 队列都满了 判定异常流量 回执带上原方块让客户端补回去
                 DigAdmit::Reject => {
                     let id = manager.block(x, y, z);
                     let meta = manager.meta(x, y, z);
-                    push_block_broken(&outbound, addr, x, y, z, id, meta, false, None);
+                    push_block_broken(outbound, addr, x, y, z, id, meta, false, None);
                 }
             }
         }
@@ -1758,11 +2736,13 @@ fn dispatch(
             let (cx, cy, cz) = click;
             let (tx, ty, tz) = target;
             let mut cells = cells;
-            let mut ok = manager.block(cx, cy, cz) != 0 && placeable(manager, tx, ty, tz);
+            // 按要放的方块判定合法性 植物必须有基底(杜绝草上叠草)
+            let mut ok = manager.block(cx, cy, cz) != 0
+                && placeable(manager, tx, ty, tz, cells.first.id);
             if ok {
                 if let Some(second) = cells.second {
                     let (sx, sy, sz) = (tx + second.dx, ty + second.dy, tz + second.dz);
-                    ok = placeable(manager, sx, sy, sz);
+                    ok = placeable(manager, sx, sy, sz, second.id);
                 }
             }
             // 铰链位要读放置前的邻居 所以放在写入之前算
@@ -1777,9 +2757,11 @@ fn dispatch(
             }
             if ok {
                 manager.set_block_meta(tx, ty, tz, cells.first.id, cells.first.meta);
+                physics::on_placed(manager, physics_queue, tx, ty, tz, cells.first.id, ticks);
                 if let Some(second) = cells.second {
                     let (sx, sy, sz) = (tx + second.dx, ty + second.dy, tz + second.dz);
                     manager.set_block_meta(sx, sy, sz, second.id, second.meta);
+                    physics::on_placed(manager, physics_queue, sx, sy, sz, second.id, ticks);
                 }
             }
             let mut buffer = outbound.lock().unwrap_or_else(|e| e.into_inner());
@@ -1813,6 +2795,118 @@ fn dispatch(
                 chunks_complete: false,
             });
         }
+        // 投射物: 生成实体并广播 AddEntity
+        RegionMsg::LaunchProjectile { eid, kind, position, direction, speed } => {
+            let p = crate::entity::projectile::Projectile::new(eid, kind, position, direction, speed);
+            let center = p.position;
+            push_outbound(outbound, RegionOutbound {
+                to: None,
+                skip: None,
+                around: Some((center, view_radius_blocks(view_distance))),
+                bodies: vec![p.add_packet()],
+                events: Vec::new(),
+                chunks_complete: false,
+            });
+            projectiles.push(p);
+        }
+        // 功能物品对方块使用 原子应用方块改动并唤醒物理
+        RegionMsg::UseItemOn { addr, item, click, target, slot } => {
+            let target_id = manager.block(click.0, click.1, click.2);
+            let target_meta = manager.meta(click.0, click.1, click.2);
+            let place_block = manager.block(target.0, target.1, target.2);
+            let below_solid = target.1 > 0 && !crate::level::generator::blocks::is_transparent(
+                manager.block(target.0, target.1 - 1, target.2)
+            );
+            let result = crate::item::functional::use_item_on(
+                item, click, target_id, target_meta, target, place_block, below_solid,
+            );
+            if let Some(result) = result {
+                let mut changes: Vec<crate::level::physics::CellChange> = Vec::new();
+                for set in &result.sets {
+                    if manager.owns(set.x >> 4, set.z >> 4) {
+                        manager.set_block_meta(set.x, set.y, set.z, set.id, set.meta);
+                        changes.push(crate::level::physics::CellChange {
+                            x: set.x, y: set.y, z: set.z, id: set.id, meta: set.meta,
+                        });
+                        physics::on_placed(manager, physics_queue, set.x, set.y, set.z, set.id, ticks);
+                        // 装液体把源挖空了 唤醒邻居让流动液体回缩
+                        if set.id == 0 {
+                            physics::on_broken(manager, physics_queue, set.x, set.y, set.z, ticks);
+                        }
+                    }
+                }
+                if !changes.is_empty() {
+                    push_outbound(outbound, RegionOutbound {
+                        to: None, skip: None, around: None, bodies: Vec::new(),
+                        events: vec![RegionEvent::BlockChanged { cells: changes }],
+                        chunks_complete: false,
+                    });
+                }
+                // 回写手持物品(满桶/空桶/消耗)与耐久 并同步背包给该玩家
+                if let Some(player) = players.get_mut(&addr) {
+                    let mut sync = false;
+                    match result.replace {
+                        Some(Some(new_item)) => {
+                            if slot < player.state.inventory.len() {
+                                player.state.inventory[slot] = Some(new_item);
+                            }
+                            sync = true;
+                        }
+                        Some(None) => {
+                            if slot < player.state.inventory.len() {
+                                player.state.inventory[slot] = None;
+                            }
+                            sync = true;
+                        }
+                        None => {}
+                    }
+                    if result.damage_tool && player.state.damage_held_tool() {
+                        sync = true;
+                    }
+                    if sync {
+                        push_outbound(outbound, RegionOutbound {
+                            to: Some(addr), skip: None, around: None,
+                            bodies: vec![player.state.inventory_packet().encode()],
+                            events: Vec::new(), chunks_complete: false,
+                        });
+                    }
+                }
+            }
+        }
+        // global 分配好 eid 回投 清除重力方块并生成下落实体
+        RegionMsg::AddFallingBlock { eid, x, y, z, id: bid, meta, creative } => {
+            falls_pending.remove(&(x, y, z));
+            // 方块可能在这期间被挖了/被别的实体占了 只有仍是原重力方块才生成
+            let still_fallable = manager.block(x, y, z) == bid
+                && physics::fall_check(manager, x, y, z).is_some();
+            if still_fallable {
+                let air = crate::level::generator::blocks::AIR;
+                manager.set_block_meta(x, y, z, air, 0);
+                let block = FallingBlock::new(eid, bid, meta, (x, y, z), creative);
+                let add_packet = block.add_packet();
+                let center = block.position;
+                // 原版 HeavyBlock::startFalling 里 setBlockAndData(pos, AIR, 3) 的 flags=3
+                // 就是 FLAG_ALL: 客户端必须同时收到"原格变空气"才会删掉本地那块方块.
+                // 之前只发 AddEntity 导致客户端原地留一块"假沙子" + 下落实体并存.
+                // 两条包放同一 bodies 按序下发: 先清方块 再生成实体.
+                let clear_packet = UpdateBlockPacket::single(x, y, z, air, 0).encode();
+                falling_blocks.push(block);
+                push_outbound(outbound, RegionOutbound {
+                    to: None,
+                    skip: None,
+                    around: Some((center, view_radius_blocks(view_distance))),
+                    bodies: vec![clear_packet, add_packet],
+                    events: Vec::new(),
+                    chunks_complete: false,
+                });
+                // 唤醒四邻 让液体填补/其它重力方块跟进
+                physics::on_broken(manager, physics_queue, x, y, z, ticks);
+            }
+        }
+        #[cfg(test)]
+        RegionMsg::SetBlockForTest { x, y, z, id } => {
+            manager.set_block(x, y, z, id);
+        }
         // 新玩家出生 把本分片已有的掉落物补发给他
         RegionMsg::SendDrops { addr } => {
             if !drops.is_empty() {
@@ -1833,14 +2927,21 @@ fn dispatch(
                 drop.age = age;
             }
         }
-        RegionMsg::Gc { live_chunks } => {
-            *gc_chunks = live_chunks;
+        RegionMsg::ViewInterest { player, chunks } => {
+            // 另一分片同步过来的视野兴趣：整集替换，空集代表玩家离开
+            if chunks.is_empty() {
+                remote_views.remove(&player);
+            } else {
+                remote_views.insert(player, chunks.into_iter().collect());
+            }
         }
         RegionMsg::Transfer {
             addr,
             player,
             view_distance,
         } => {
+            // 接管即归属：跨区迁移在这里落地，后续入站包直接投到本分片
+            player_index.insert(addr, id);
             // 视野按新位置重建 区块队列重新排队
             let mut fresh = RegionPlayer::new(player.state, view_distance);
             // 传送后的纠正标记要跟着走 否则落地第一包就被旧坐标盖掉
@@ -1906,6 +3007,10 @@ fn dispatch(
                 }
             };
 
+            // 归属立即生效：跨区传送后到站的包直接进目标分片
+            // （目标分片先处理 Transfer 再处理这些包）
+            player_index.insert(addr, owner);
+
             // 落点与归属放进同一批 全局镜像不会晚一拍才更新
             let reset = MovePlayerPacket::teleport(0, position, yaw, pitch).encode();
             push_outbound(
@@ -1965,13 +3070,54 @@ fn dispatch(
                 &packet,
                 gamemode,
                 view_distance,
+                containers,
+                open_targets,
+                player_index,
             );
             let events = result.events;
-            let result = region_handler::PacketResult {
-                commands: result.commands,
-                players: result.players,
-                events: Vec::new(),
-            };
+            match reply {
+                Some(reply) => {
+                    // 同步模式（测试）：一次性带回包与玩家状态快照
+                    let _ = reply.send(region_handler::PacketResult {
+                        commands: result.commands,
+                        players: result.players,
+                        events: Vec::new(),
+                    });
+                }
+                None => {
+                    // 异步模式：回包直接走本分片出口，玩家状态用事件回写 global 镜像
+                    for cmd in result.commands {
+                        if let SendCmd::GamePackets { addr, bodies } = cmd {
+                            push_outbound(
+                                outbound,
+                                RegionOutbound {
+                                    to: Some(addr),
+                                    skip: None,
+                                    around: None,
+                                    bodies,
+                                    events: Vec::new(),
+                                    chunks_complete: false,
+                                },
+                            );
+                        }
+                    }
+                    if !result.players.is_empty() {
+                        push_outbound(
+                            outbound,
+                            RegionOutbound {
+                                to: None,
+                                skip: None,
+                                around: None,
+                                bodies: Vec::new(),
+                                events: vec![RegionEvent::PlayersSync {
+                                    players: result.players,
+                                }],
+                                chunks_complete: false,
+                            },
+                        );
+                    }
+                }
+            }
             if !events.is_empty() {
                 push_outbound(
                     outbound,
@@ -1985,7 +3131,6 @@ fn dispatch(
                     },
                 );
             }
-            let _ = reply.send(result);
         }
         RegionMsg::SyncPlayer { addr, state } => {
             if let Some(player) = players.get_mut(&addr) {
@@ -1999,6 +3144,7 @@ fn dispatch(
         RegionMsg::LightDone { receipt } => {
             // 一个任务一份回执 停机 drain 靠这个计数等所有在途任务落地
             *light_in_flight = light_in_flight.saturating_sub(1);
+            let owner = receipt.owner;
             let keys: Vec<(i32, i32)> =
                 receipt.chunks.iter().map(|data| (data.x, data.z)).collect();
             manager.apply_light_receipt(receipt);
@@ -2010,6 +3156,36 @@ fn dispatch(
                     // 脏数据也不会把已下发的区块重发一遍
                     if view.awaiting_light.remove(&key) && !view.pending_chunks.contains(&key) {
                         view.pending_chunks.push_back(key);
+                    }
+                }
+            }
+            // 跨界代发的区块之前因没算光照被挂起 现在目标区块 lit 打开了才真正下发。
+            // owner 是任务目标必定已开 lit；keys 里可能只是邻居边界修正，不能单独据此发。
+            let mut ready = Vec::new();
+            if manager.is_lit(owner.0, owner.1) && io.foreign_lit_wait.contains_key(&owner) {
+                ready.push(owner);
+            }
+            for key in ready {
+                if let Some(waiters) = io.foreign_lit_wait.remove(&key) {
+                    let data = manager.payload(key.0, key.1);
+                    let body = FullChunkDataPacket {
+                        chunk_x: key.0,
+                        chunk_z: key.1,
+                        order: ORDER_COLUMNS,
+                        data,
+                    }
+                    .encode();
+                    for (addr, _ack) in waiters {
+                        let mut buffer = outbound.lock().unwrap_or_else(|e| e.into_inner());
+                        buffer.push(RegionOutbound {
+                            to: Some(addr),
+                            skip: None,
+                            around: None,
+                            bodies: vec![body.clone()],
+                            events: Vec::new(),
+                            chunks_complete: false,
+                        });
+                        io.settle_foreign(addr, registry);
                     }
                 }
             }
@@ -2048,10 +3224,12 @@ mod tests {
             Generator::flat(),
             registry,
             directory,
+            Arc::new(PlayerIndex::new()),
             IDLE_SHUTDOWN_TICKS,
             crate::config::DEFAULT_VIEW_DISTANCE,
             ChunkIoPool::new(None, 1),
             LightService::start(),
+            None,
         )
     }
 
@@ -2451,7 +3629,8 @@ mod tests {
         // 站在分片中间 半径 1 的下发圈是完整 3x3 九块 都归自己
         region.join(addr, player_at((100.5, 5.0, 100.5), 1));
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // 全量测试并行跑时 CPU 争抢会让 region tick 变慢，窗口放宽到 5s
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut bodies = 0usize;
         loop {
             let out = region.drain_outbound();
@@ -2548,5 +3727,228 @@ mod tests {
         let id = region.id();
         assert_eq!(id, RegionId { x: 0, z: 0 });
         drop(region);
+    }
+
+    // 分片存活集 = 本地玩家视野 ∪ 远端玩家的兴趣
+    #[test]
+    fn live_chunks_union_local_and_remote_interest() {
+        let addr: std::net::SocketAddr = "127.0.0.1:50010".parse().unwrap();
+        let remote_peer: std::net::SocketAddr = "127.0.0.1:50011".parse().unwrap();
+
+        let mut players = HashMap::new();
+        players.insert(addr, player_at((0.5, 5.0, 0.5), 1));
+        let mut remote = HashMap::new();
+        remote.insert(remote_peer, HashSet::from([(10, 10), (11, 10)]));
+
+        let live = live_chunks(&players, &remote);
+        // 半径 1 的 3x3 加两个远端区块
+        assert_eq!(live.len(), 11);
+        assert!(live.contains(&(-1, -1)) && live.contains(&(1, 1)));
+        assert!(live.contains(&(10, 10)) && live.contains(&(11, 10)));
+    }
+
+    // 视野兴趣按属主分组投递；属主缺失时请求 global 重建且不重复发送
+    #[test]
+    fn view_interest_syncs_and_requests_missing_owners() {
+        let registry = Arc::new(RegionRegistry::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owner = RegionId { x: -1, z: 0 };
+        registry.register(owner, tx);
+        let outbox = Arc::new(Mutex::new(Vec::new()));
+
+        let addr: std::net::SocketAddr = "127.0.0.1:50012".parse().unwrap();
+        let mut players = HashMap::new();
+        players.insert(addr, player_at((0.5, 5.0, 0.5), 1));
+        let home = RegionId { x: 0, z: 0 };
+
+        let mut interest = ViewInterest::new();
+        interest.sync(&players, &registry, &outbox, home);
+
+        match rx.recv().expect("属主分片应收到视野兴趣") {
+            RegionMsg::ViewInterest { player, chunks } => {
+                assert_eq!(player, addr);
+                assert!(!chunks.is_empty());
+            }
+            _ => panic!("应收到视野兴趣"),
+        }
+        // (0,-1) 和 (-1,-1) 还没建起来，要请 global 重建
+        let ensure = {
+            let events = outbox.lock().unwrap();
+            events
+                .iter()
+                .flat_map(|item| &item.events)
+                .filter(|event| matches!(event, RegionEvent::EnsureRegion { .. }))
+                .count()
+        };
+        assert!(ensure > 0, "缺失的属主分片没有被请求重建");
+
+        // 视野没变且属主已收到过 不再重复投递
+        interest.sync(&players, &registry, &outbox, home);
+        assert!(rx.try_recv().is_err(), "视野未变不应重复发送");
+    }
+
+    // 从下行里等某个玩家的一组包（按 pid 各取第一条）
+    // 同一次下行里往往连着好几个包 必须一并收下再判断
+    fn wait_bodies(
+        region: &RegionHandle,
+        addr: std::net::SocketAddr,
+        pids: &[u8],
+    ) -> HashMap<u8, Vec<u8>> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut found: HashMap<u8, Vec<u8>> = HashMap::new();
+        loop {
+            for item in region.drain_outbound() {
+                if item.to != Some(addr) {
+                    continue;
+                }
+                for body in item.bodies {
+                    let Some(pid) = body.first().copied() else {
+                        continue;
+                    };
+                    if pids.contains(&pid) && !found.contains_key(&pid) {
+                        found.insert(pid, body.to_vec());
+                    }
+                }
+            }
+            if found.len() == pids.len() {
+                return found;
+            }
+            assert!(Instant::now() < deadline, "没有等到包 {pids:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // 解 CONTAINER_SET_CONTENT 里的某一格
+    fn content_slot(body: &[u8], slot: usize) -> ItemStack {
+        use crate::network::protocol::item::read_slot;
+        use crate::utils::binary::BinaryReader;
+
+        // pid(u8) + window(u8) + count(u16) 之后是连续槽位
+        let mut reader = BinaryReader::new(&body[4..]);
+        for _ in 0..slot {
+            read_slot(&mut reader).expect("槽位编码损坏");
+        }
+        read_slot(&mut reader).expect("槽位编码损坏")
+    }
+
+    // 容器状态归方块属主分片：开窗下发内容、槽位落地、重开还在、挖掉自动关窗
+    #[test]
+    fn container_opens_slots_and_closes_in_owner_region() {
+        use crate::network::protocol::pid::{CONTAINER_CLOSE, CONTAINER_OPEN, CONTAINER_SET_CONTENT};
+
+        let region = spawn_flat(0, 0);
+        let addr: std::net::SocketAddr = "127.0.0.1:50094".parse().unwrap();
+        // 在 (2,5,2) 放个箱子 容器状态跟着方块落在本分片
+        assert!(place_and_wait(
+            &region,
+            (2, 4, 2),
+            (2, 5, 2),
+            crate::level::generator::blocks::CHEST
+        ));
+        region.join(addr, player_at((2.5, 5.0, 2.5), 1));
+
+        // 开窗：先 CONTAINER_OPEN 再 CONTAINER_SET_CONTENT
+        region
+            .tx
+            .send(RegionMsg::OpenContainerFor { addr, x: 2, y: 5, z: 2 })
+            .unwrap();
+        let packets = wait_bodies(&region, addr, &[CONTAINER_OPEN, CONTAINER_SET_CONTENT]);
+        let open = &packets[&CONTAINER_OPEN];
+        let content = &packets[&CONTAINER_SET_CONTENT];
+        assert_eq!(content[1], open[1], "内容包与开窗包窗口 id 不一致");
+        // 27 格的箱子 刚放下时全空
+        assert_eq!(&content[2..4], &27u16.to_be_bytes());
+        assert_eq!(content_slot(content, 3), ItemStack { id: 0, count: 0, damage: 0 });
+
+        // 槽位变更由玩家所在分片转发给属主分片 落进容器状态
+        let stored = ItemStack { id: 4, count: 5, damage: 0 };
+        region
+            .tx
+            .send(RegionMsg::ContainerSlotFor { addr, slot: 3, item: Some(stored) })
+            .unwrap();
+        // 同通道有序 关窗处理完再开窗就能确认前面的槽位已经落地
+        region.tx.send(RegionMsg::ContainerCloseFor { addr }).unwrap();
+        region
+            .tx
+            .send(RegionMsg::OpenContainerFor { addr, x: 2, y: 5, z: 2 })
+            .unwrap();
+        // 关过窗后重开一定重新发 CONTAINER_OPEN
+        let packets = wait_bodies(&region, addr, &[CONTAINER_OPEN, CONTAINER_SET_CONTENT]);
+        let content = &packets[&CONTAINER_SET_CONTENT];
+        assert_eq!(content_slot(content, 3), stored, "关窗后容器内容丢了");
+
+        // 挖掉箱子：容器状态随方块消失 打开过的玩家补一条关窗
+        region.break_block_for(addr, 2, 5, 2);
+        wait_bodies(&region, addr, &[CONTAINER_CLOSE]);
+        assert_eq!(region.block(2, 5, 2), 0);
+    }
+
+    // 熔炉烧制在属主分片推进：点燃后改方块为 62 并广播给视野内玩家
+    #[test]
+    fn furnace_lights_in_owner_region_and_broadcasts() {
+        use crate::network::protocol::pid::UPDATE_BLOCK;
+
+        let region = spawn_flat(0, 0);
+        let addr: std::net::SocketAddr = "127.0.0.1:50093".parse().unwrap();
+        assert!(place_and_wait(
+            &region,
+            (3, 4, 3),
+            (3, 5, 3),
+            crate::level::generator::blocks::FURNACE
+        ));
+        region.join(addr, player_at((3.5, 5.0, 3.5), 1));
+
+        region
+            .tx
+            .send(RegionMsg::OpenContainerFor { addr, x: 3, y: 5, z: 3 })
+            .unwrap();
+        // 铁矿 + 煤炭 下一拍点燃并开始烧制
+        region
+            .tx
+            .send(RegionMsg::ContainerSlotFor {
+                addr,
+                slot: 0,
+                item: Some(ItemStack { id: 15, count: 1, damage: 0 }),
+            })
+            .unwrap();
+        region
+            .tx
+            .send(RegionMsg::ContainerSlotFor {
+                addr,
+                slot: 1,
+                item: Some(ItemStack { id: 263, count: 1, damage: 0 }),
+            })
+            .unwrap();
+
+        // 点燃走广播（to=None）等 0x9f 里出现燃烧中的熔炉 62
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut lit = false;
+        while !lit {
+            for item in region.drain_outbound() {
+                if item.to.is_some() {
+                    continue;
+                }
+                for body in item.bodies {
+                    // pid | count(i32) | x(i32) | z(i32) | y(u8) | id(u8) | meta
+                    if body.first() != Some(&UPDATE_BLOCK) {
+                        continue;
+                    }
+                    let x = i32::from_be_bytes(body[5..9].try_into().unwrap());
+                    let z = i32::from_be_bytes(body[9..13].try_into().unwrap());
+                    let y = body[13];
+                    let id = body[14];
+                    if (x, y as i32, z) == (3, 5, 3) && id == crate::level::generator::blocks::BURNING_FURNACE {
+                        lit = true;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "熔炉没有点燃");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // 方块本身也已经变成燃烧中的熔炉
+        assert_eq!(
+            region.block(3, 5, 3),
+            crate::level::generator::blocks::BURNING_FURNACE
+        );
     }
 }

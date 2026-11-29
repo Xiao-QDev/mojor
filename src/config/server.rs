@@ -87,9 +87,14 @@ impl Default for ServerConfig {
 impl ServerConfig {
     // MCPE 的 pong serverName 字段 分号分隔
     pub fn server_name(&self) -> String {
+        self.server_name_with_online(self.online_players)
+    }
+
+    // 在线人数由运行时提供 服务器列表刷新时才能看到实时人数
+    pub fn server_name_with_online(&self, online: u32) -> String {
         format!(
             "MCPE;{};{};{};{};{}",
-            self.motd, CURRENT_PROTOCOL, VERSION, self.online_players, self.max_players
+            self.motd, CURRENT_PROTOCOL, VERSION, online, self.max_players
         )
     }
 }

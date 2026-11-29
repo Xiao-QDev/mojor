@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -61,8 +62,9 @@ struct ConnHandle {
 
 pub struct RakNetServer {
     socket: Arc<UdpSocket>,
+    config: Arc<Config>,
     server_id: u64,
-    server_name: Arc<str>,
+    online_count: Arc<AtomicUsize>,
     net_tx: mpsc::Sender<NetEvent>,
     cmd_rx: mpsc::Receiver<SendCmd>,
     sessions: HashMap<SocketAddr, ConnHandle>,
@@ -71,17 +73,18 @@ pub struct RakNetServer {
 
 impl RakNetServer {
     pub fn new(
+        config: Arc<Config>,
         socket: Arc<UdpSocket>,
-        config: &Config,
         net_tx: mpsc::Sender<NetEvent>,
         server_id: u64,
         cmd_rx: mpsc::Receiver<SendCmd>,
+        online_count: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             socket,
+            config,
             server_id,
-            // pong 名称启动时算一次 之后每个 ping 不再分配字符串
-            server_name: Arc::from(config.server_name()),
+            online_count,
             net_tx,
             cmd_rx,
             sessions: HashMap::new(),
@@ -121,7 +124,14 @@ impl RakNetServer {
                     // 离线 ping 无会话 直接在收包循环回送
                     if matches!(packet[0], ID_UNCONNECTED_PING | ID_UNCONNECTED_PING_OPEN_CONNECTIONS) {
                         if let Ok(ping) = UnconnectedPing::decode(packet) {
-                            let pong = UnconnectedPong::reply_to(ping, self.server_id, self.server_name.as_ref());
+                            // 人数不能超过上限 否则部分客户端会直接不显示这条服务器项
+                            let online = self
+                                .online_count
+                                .load(Ordering::Relaxed)
+                                .min(self.config.max_players as usize) as u32;
+                            let server_name = self.config.server_name_with_online(online);
+                            let pong =
+                                UnconnectedPong::reply_to(ping, self.server_id, &server_name);
                             if let Ok(data) = pong.encode() {
                                 let _ = socket.send_to(&data, peer).await;
                             }
@@ -332,6 +342,7 @@ mod tests {
     use crate::raknet::protocol::packets::{
         ID_OPEN_CONNECTION_REPLY_1, ID_OPEN_CONNECTION_REQUEST_1, ID_UNCONNECTED_PONG,
     };
+    use crate::utils::binary::BinaryReader;
     use std::time::Duration;
 
     fn ping_packet(pid: u8, ping_id: u64) -> Vec<u8> {
@@ -346,17 +357,51 @@ mod tests {
         mpsc::Receiver<NetEvent>,
         tokio::task::JoinHandle<Result<()>>,
     ) {
+        let (addr, _online, rx, handle) = start_with_online(0).await;
+        (addr, rx, handle)
+    }
+
+    async fn start_with_online(
+        online: usize,
+    ) -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        mpsc::Receiver<NetEvent>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = socket.local_addr().unwrap();
         let (tx, rx) = mpsc::channel(16);
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        let server = RakNetServer::new(socket, &Config::default(), tx, 0x006d_6f6a_6f72, cmd_rx);
+        let online = Arc::new(AtomicUsize::new(online));
+        let server = RakNetServer::new(
+            Arc::new(Config::default()),
+            socket,
+            tx,
+            0x006d_6f6a_6f72,
+            cmd_rx,
+            Arc::clone(&online),
+        );
         // 把下行发送端留在 task 里 否则通道关闭会让服务器立即退出
         let handle = tokio::spawn(async move {
             let _keep_cmd_tx = cmd_tx;
             server.run().await
         });
-        (addr, rx, handle)
+        (addr, online, rx, handle)
+    }
+
+    async fn recv_pong(client: &UdpSocket) -> String {
+        let mut buf = [0u8; 2048];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut r = BinaryReader::new(&buf[..len]);
+        assert_eq!(r.get_u8().unwrap(), ID_UNCONNECTED_PONG);
+        r.get_u64().unwrap();
+        r.get_u64().unwrap();
+        assert_eq!(r.get_bytes(16).unwrap(), MAGIC.as_slice());
+        r.get_string().unwrap()
     }
 
     #[tokio::test]
@@ -380,6 +425,33 @@ mod tests {
             assert_eq!(&buf[17..33], MAGIC.as_slice());
             assert!(len > 35);
         }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pong_uses_live_online_count() {
+        let (addr, online, _rx, handle) = start_with_online(2).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        client
+            .send_to(&ping_packet(ID_UNCONNECTED_PING, 1), addr)
+            .await
+            .unwrap();
+        assert_eq!(
+            recv_pong(&client).await,
+            Config::default().server_name_with_online(2)
+        );
+
+        online.store(5, Ordering::Relaxed);
+        client
+            .send_to(&ping_packet(ID_UNCONNECTED_PING, 2), addr)
+            .await
+            .unwrap();
+        assert_eq!(
+            recv_pong(&client).await,
+            Config::default().server_name_with_online(5)
+        );
+
         handle.abort();
     }
 

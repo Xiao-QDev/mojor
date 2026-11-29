@@ -1,5 +1,6 @@
 use std::io::IsTerminal;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::net::UdpSocket;
@@ -200,7 +201,17 @@ async fn main() -> Result<()> {
     };
     info!("Terrain generator: {}", generator.name());
 
-    let listener = RakNetServer::new(socket, &config, net_tx, server_id, cmd_rx);
+    // MOTD 人数由主循环刷新 RakNet 回 pong 时直接读这里
+    // 用已登录玩家数 不把只建了 RakNet 会话的连接算进去
+    let online_count = Arc::new(AtomicUsize::new(0));
+    let listener = RakNetServer::new(
+        Arc::clone(&config),
+        socket,
+        net_tx,
+        server_id,
+        cmd_rx,
+        Arc::clone(&online_count),
+    );
     let udp = tokio::spawn(async move {
         // 监听循环退出后端口就没人收了 必须留痕 否则表现为"突然连不进去"
         if let Err(error) = listener.run().await {
@@ -228,7 +239,19 @@ async fn main() -> Result<()> {
     );
 
     tokio::select! {
-        res = tick::run(net_rx, cmd_tx, config.gamemode, storage, generator, config.seed, config.view_distance, config.mojor.effective_io_workers(), config.world.clone(), config.max_players) => { res?; }
+        res = tick::run(
+            net_rx,
+            cmd_tx,
+            Arc::clone(&online_count),
+            config.gamemode,
+            storage,
+            generator,
+            config.seed,
+            config.view_distance,
+            config.mojor.effective_io_workers(),
+            config.world.clone(),
+            config.max_players,
+        ) => { res?; }
     }
 
     udp.abort();

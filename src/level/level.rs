@@ -12,9 +12,8 @@ use crate::level::chunk_io::ChunkIoPool;
 use crate::level::chunk_loader::ChunkLoader;
 use crate::level::generator::Generator;
 use crate::level::light::LightService;
-use crate::level::region::RegionId;
-
-
+use crate::level::region::{PlayerIndex, RegionId};
+use crate::network::SendCmd;
 
 // 世界入口 Folia 式分片：区块按 region 归组 每个 region 一套缓存与生成器
 // 一个 region 对应一个 mjr 文件 落盘与缓存都以 region 为单位
@@ -28,6 +27,8 @@ pub struct Level {
     registry: Arc<RegionRegistry>,
     // 全局玩家目录 由 global region 写 各分片只读
     directory: Arc<PlayerDirectory>,
+    // 玩家归属表：分片跨区接管时直接更新，网络线程按它投递
+    player_index: Arc<PlayerIndex>,
     // 分片连续空闲多少 tick 后上报
     idle_ticks: u64,
     // 可见半径换算用的视距 与网络层一致 启动时定死
@@ -36,6 +37,9 @@ pub struct Level {
     io: Arc<ChunkIoPool>,
     // 全局共享的异步光照服务 所有分片往同一个 worker 提交任务
     light: Arc<LightService>,
+    // RakNet 写通道。生产环境注入后 region 线程直接把下行发给网络层，
+    // 不再等 global tick 逐条展开；测试不注入，仍从 outbound 断言。
+    network_sink: Option<tokio::sync::mpsc::Sender<SendCmd>>,
 }
 
 impl Level {
@@ -46,10 +50,12 @@ impl Level {
             regions: HashMap::new(),
             registry: Arc::new(RegionRegistry::new()),
             directory: Arc::new(PlayerDirectory::new()),
+            player_index: Arc::new(PlayerIndex::new()),
             idle_ticks: IDLE_SHUTDOWN_TICKS,
             view_distance: DEFAULT_VIEW_DISTANCE,
             io: ChunkIoPool::new(None, 1),
             light: LightService::start(),
+            network_sink: None,
         }
     }
 
@@ -76,6 +82,12 @@ impl Level {
         self.view_distance = view_distance;
     }
 
+    // 生产环境注入 RakNet 写通道：之后新建的分片直接把下行发到网络层
+    // 必须在登录前调用（分片是登录时才按需创建的）
+    pub(crate) fn set_network_sink(&mut self, sink: tokio::sync::mpsc::Sender<SendCmd>) {
+        self.network_sink = Some(sink);
+    }
+
     // 取本分片的执行单元 不在就按模板起一个线程
     fn region(&mut self, id: RegionId) -> &RegionHandle {
         if !self.regions.contains_key(&id) {
@@ -85,10 +97,12 @@ impl Level {
                 self.template.clone(),
                 self.registry.clone(),
                 self.directory.clone(),
+                self.player_index.clone(),
                 self.idle_ticks,
                 self.view_distance,
                 self.io.clone(),
                 self.light.clone(),
+                self.network_sink.clone(),
             );
             self.regions.insert(id, handle);
         }
@@ -181,11 +195,36 @@ impl Level {
         self.ensure_view_regions(player.view.chunk_center, player.view.radius);
         let (x, z) = (player.state.position.0, player.state.position.2);
         let id = RegionId::of_block(x.floor() as i32, z.floor() as i32);
+        // 归属先落地 入站包从这一刻起按新属主投递
+        self.player_index.insert(addr, id);
         self.region(id).join(addr, player);
     }
 
-    pub(crate) fn leave(&mut self, addr: std::net::SocketAddr, id: RegionId) -> bool {
-        self.region(id).leave(addr)
+    // 按需把被空闲回收的分片建回来：别的分片投递跨界区块时发现属主不在，
+    // 会发 EnsureRegion 过来，下一拍重投就能成功。
+    pub(crate) fn ensure_region(&mut self, id: RegionId) {
+        let _ = self.region(id);
+    }
+
+    // 玩家下线：摘掉归属再让属主分片撤人
+    // 分片已被空闲回收时只清表 不为了下线把线程重新建起来
+    pub(crate) fn leave(&mut self, addr: std::net::SocketAddr) -> bool {
+        let Some(id) = self.player_index.remove(addr) else {
+            return false;
+        };
+        match self.regions.get(&id) {
+            Some(handle) => handle.leave(addr),
+            None => false,
+        }
+    }
+
+    pub(crate) fn player_region(&self, addr: std::net::SocketAddr) -> Option<RegionId> {
+        self.player_index.get(addr)
+    }
+
+    // 这个分片名下是否还有玩家（空闲回收判定）
+    pub(crate) fn region_has_player(&self, id: RegionId) -> bool {
+        self.player_index.owns(id)
     }
 
     // 玩家跨区前先把目标位置视野涉及的分片都建好
@@ -229,15 +268,6 @@ impl Level {
         loader.gc_files(&keys)
     }
 
-    // 业务 GC 把玩家视野算出来的可达区块投给每个分片
-    pub(crate) fn run_gc(&mut self, roots: &HashMap<RegionId, HashSet<(i32, i32)>>) {
-        let ids: Vec<RegionId> = self.regions.keys().copied().collect();
-        for id in ids {
-            let live = roots.get(&id).cloned().unwrap_or_default();
-            self.region(id).gc(live);
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn set_idle_ticks_for_test(&mut self, ticks: u64) {
         self.idle_ticks = ticks;
@@ -279,6 +309,24 @@ impl Level {
     ) -> PacketResult {
         self.region(id)
             .handle_packet(addr, packet, gamemode, view_distance)
+    }
+
+    // 异步投递：主线程只入队不等待，回包由分片直接发出
+    pub(crate) fn handle_packet_async(
+        &mut self,
+        addr: std::net::SocketAddr,
+        id: RegionId,
+        packet: &[u8],
+        gamemode: u8,
+        view_distance: i32,
+    ) {
+        self.region(id)
+            .handle_packet_async(addr, packet, gamemode, view_distance);
+    }
+
+    // 是否已经注入 RakNet 写通道（决定入站包同步还是异步处理）
+    pub(crate) fn has_network_sink(&self) -> bool {
+        self.network_sink.is_some()
     }
 
     #[cfg(test)]
@@ -327,10 +375,34 @@ impl Level {
             .add_drop(eid, item, block);
     }
 
-    // 熔炉点燃/熄火 让方块属主分片真正改世界 id(61/62)
-    pub(crate) fn set_furnace_lit(&mut self, x: i32, y: i32, z: i32, lit: bool) {
-        let id = RegionId::of_block(x, z);
-        self.region(id).set_furnace_lit(x, y, z, lit);
+    // 重力方块下落实体交给方块属主分片生成
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_falling_block(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        eid: i64,
+        id: u8,
+        meta: u8,
+        creative: bool,
+    ) {
+        self.region(RegionId::of_block(x, z))
+            .add_falling_block(eid, x, y, z, id, meta, creative);
+    }
+
+    // 投射物由抛出点所在分片生成 global 分配好 eid 后回投
+    pub(crate) fn launch_projectile(
+        &mut self,
+        eid: i64,
+        kind: crate::entity::projectile::ProjectileKind,
+        position: (f32, f32, f32),
+        direction: (f32, f32, f32),
+        speed: f32,
+    ) {
+        let id = RegionId::of_block(position.0.floor() as i32, position.2.floor() as i32);
+        self.region(id)
+            .launch_projectile(eid, kind, position, direction, speed);
     }
 
     // 玩家出生 让所有分片把已有的掉落物补发给他

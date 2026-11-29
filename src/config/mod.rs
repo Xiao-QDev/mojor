@@ -10,9 +10,9 @@ pub use mojor::MoJorConfig;
 pub use server::ServerConfig;
 
 // 视距上限 再大单次要下发的区块数量会让内存与网络都吃不消
-pub const MAX_VIEW_DISTANCE: i32 = 8;
+pub const MAX_VIEW_DISTANCE: i32 = 12;
 // 0.14 客户端进服默认按 2 个区块半径要区块
-pub const DEFAULT_VIEW_DISTANCE: i32 = 2;
+pub const DEFAULT_VIEW_DISTANCE: i32 = 4;
 
 // 组合成最终配置 基础项可直接通过 Deref 访问 config.bind / config.world
 #[derive(Debug, Clone, Default)]
@@ -48,6 +48,10 @@ impl Config {
 
     pub fn server_name(&self) -> String {
         self.server.server_name()
+    }
+
+    pub fn server_name_with_online(&self, online: u32) -> String {
+        self.server.server_name_with_online(online)
     }
 
     // 环境变量优先级最高 容器里不用改文件就能覆盖
@@ -131,6 +135,15 @@ mod tests {
         assert_eq!(
             c.server_name(),
             format!("MCPE;{};70;{};0;20", c.motd, server::VERSION)
+        );
+    }
+
+    #[test]
+    fn server_name_uses_live_online_count() {
+        let c = Config::default();
+        assert_eq!(
+            c.server_name_with_online(7),
+            format!("MCPE;{};70;{};7;20", c.motd, server::VERSION)
         );
     }
 

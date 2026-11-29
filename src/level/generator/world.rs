@@ -3,6 +3,10 @@
 use std::collections::HashMap;
 
 use crate::level::format::chunk::{CHUNK_HEIGHT, Chunk};
+use crate::level::generator::vanilla::population::material;
+
+/// MCPE `Biome::RAIN_TEMP_THRESHOLD`，结冰判定用
+const RAIN_TEMP_THRESHOLD: f64 = 0.15;
 
 pub struct GenWorld<'a> {
     chunks: &'a mut HashMap<(i32, i32), Chunk>,
@@ -187,6 +191,90 @@ impl<'a> GenWorld<'a> {
         }
         0
     }
+
+    // ---- MCPE 语义的列查询（人口阶段专用，与上面 Nukkit 风格的助手不混用）----
+
+    /// `BlockSource::getHeightmap`：读区块里存的高度图。
+    ///
+    /// 这份高度图在 `loadChunk` 结束时由
+    /// [`recalc_heightmap`](crate::level::generator::vanilla::population::recalc_heightmap)
+    /// 写入，`postProcess` 期间装饰写方块不会更新它，所以对同一列多次查询得到的是
+    /// 生成阶段的快照——装饰器的选择依赖这一点。
+    pub fn heightmap(&self, x: i32, z: i32) -> u8 {
+        self.find_chunk(x >> 4, z >> 4)
+            .map(|chunk| chunk.height((x & 0xf) as usize, (z & 0xf) as usize))
+            .unwrap_or(0)
+    }
+
+    /// `LevelChunk::getTopSolidBlock`：从 `y_start` 往下找第一个非“可穿过”方块，
+    /// 返回它上面一格。树叶无论 `include_water` 都视为可穿过。
+    pub fn top_solid_block(&self, x: i32, y_start: i32, z: i32, include_water: bool) -> u8 {
+        let mut height = y_start;
+        loop {
+            let id = self.block(x, height, z);
+            let passable = material::is_leaves(id)
+                || (!material::blocks_motion(id)
+                    && (!include_water || !material::is_water(id)));
+            height -= 1;
+            if !(passable && height != 0) {
+                return if height != 0 { (height + 2) as u8 } else { 0 };
+            }
+        }
+    }
+
+    /// `LevelChunk::getTopRainBlockPos` 的 y：从 127 往下第一个“挡雨”方块
+    /// （材质 `getBlocksMotion()` 或 `isLiquid()`）的上面一格，整列可穿时为 -1。
+    pub fn top_rain_block_y(&self, x: i32, z: i32) -> i32 {
+        let mut y = CHUNK_HEIGHT as i32 - 1;
+        let mut height = -1;
+        while y > 0 && height == -1 {
+            let id = self.block(x, y, z);
+            if !material::blocks_motion(id) && !material::is_liquid(id) {
+                y -= 1;
+            } else {
+                height = y + 1;
+            }
+        }
+        height.min(CHUNK_HEIGHT as i32 - 1)
+    }
+
+    /// `BlockSource::isEmptyBlock`
+    pub fn is_empty_block(&self, x: i32, y: i32, z: i32) -> bool {
+        self.block(x, y, z) == material::AIR
+    }
+
+    /// 生成期的天空光：复现 `recalcHeightmap` 里那段自顶向下衰减的循环。
+    /// 生成阶段还没有光照引擎，这是唯一的天空光来源。
+    pub fn sky_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        if y <= 0 || y >= CHUNK_HEIGHT as i32 {
+            return 0;
+        }
+        let mut light = 15i32;
+        for hi in (y..CHUNK_HEIGHT as i32).rev() {
+            light -= material::light_block(self.block(x, hi, z)) as i32;
+            if light <= 0 {
+                return 0;
+            }
+        }
+        light as u8
+    }
+
+    /// `BlockSource::shouldFreezeIgnoreNeighbors`：温度够低、方块光是 0、
+    /// 且是静止/流动水（meta 为 0）时结冰。
+    pub fn should_freeze_ignore_neighbors(&self, x: i32, y: i32, z: i32) -> bool {
+        let temperature = crate::level::generator::biome::biome(self.biome(x, z)).temperature;
+        if temperature > RAIN_TEMP_THRESHOLD {
+            return false;
+        }
+        if !(0..CHUNK_HEIGHT as i32).contains(&y) {
+            return false;
+        }
+        // 生成期没有方块光源，getBrightness(BLOCK) 恒为 0 < 10
+        let id = self.block(x, y, z);
+        (id == crate::level::generator::blocks::WATER
+            || id == crate::level::generator::blocks::STILL_WATER)
+            && self.meta(x, y, z) == 0
+    }
 }
 
 #[cfg(test)]
@@ -234,5 +322,98 @@ mod tests {
         world.reset_overlay();
         assert_eq!(world.block(1, 11, 1), 0, "下一次装饰从纯地形开始");
         assert_eq!(world.block(1, 10, 1), 2);
+    }
+
+    // heightmap 是“最高遮光方块 y + 1”：植物不算，树叶算
+    #[test]
+    fn heightmap_uses_light_block_not_air() {
+        use crate::level::generator::blocks::{LEAVES, STONE, TALL_GRASS};
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set_block(2, 63, 2, STONE);
+        crate::level::generator::vanilla::population::recalc_heightmap(&mut chunk);
+        assert_eq!(chunk.height(2, 2), 64, "石头顶上一格");
+
+        chunk.set_block(2, 64, 2, TALL_GRASS);
+        crate::level::generator::vanilla::population::recalc_heightmap(&mut chunk);
+        assert_eq!(chunk.height(2, 2), 64, "高草透光，不影响高度");
+
+        chunk.set_block(2, 70, 2, LEAVES);
+        crate::level::generator::vanilla::population::recalc_heightmap(&mut chunk);
+        assert_eq!(chunk.height(2, 2), 71, "树叶挡 1 格光，算进高度");
+
+        let mut chunks = HashMap::new();
+        chunks.insert((0, 0), chunk);
+        let world = GenWorld::new(&mut chunks);
+
+        assert_eq!(world.heightmap(2, 2), 71, "population 读存下来的高度图");
+        assert_eq!(world.heightmap(5, 5), 0, "整列透光时为 0");
+    }
+
+    #[test]
+    fn top_solid_block_skips_leaves_and_water() {
+        use crate::level::generator::blocks::{LEAVES, SAND, STILL_WATER};
+        let mut chunks = HashMap::new();
+        chunks.insert((0, 0), Chunk::empty(0, 0));
+        let mut world = GenWorld::new(&mut chunks);
+
+        world.set_block(3, 60, 3, SAND);
+        world.set_block(3, 61, 3, STILL_WATER);
+        world.set_block(3, 62, 3, STILL_WATER);
+        world.set_block(3, 63, 3, LEAVES);
+
+        // 水不算实心，树叶永远跳过：第一个挡路的是 y=60 的沙子，返回 61
+        assert_eq!(world.top_solid_block(3, 127, 3, false), 61);
+        // include_water 时水面即顶面，返回 62 + 1
+        assert_eq!(world.top_solid_block(3, 127, 3, true), 63);
+    }
+
+    #[test]
+    fn top_rain_block_stops_at_water_and_solid() {
+        use crate::level::generator::blocks::{SAND, STILL_WATER, TALL_GRASS};
+        let mut chunks = HashMap::new();
+        chunks.insert((0, 0), Chunk::empty(0, 0));
+        let mut world = GenWorld::new(&mut chunks);
+
+        world.set_block(4, 60, 4, SAND);
+        world.set_block(4, 61, 4, STILL_WATER);
+        world.set_block(4, 62, 4, TALL_GRASS);
+        assert_eq!(world.top_rain_block_y(4, 4), 62, "水面上一格");
+    }
+
+    #[test]
+    fn sky_light_is_cut_off_below_surface() {
+        use crate::level::generator::blocks::{STONE, TALL_GRASS};
+        let mut chunks = HashMap::new();
+        chunks.insert((0, 0), Chunk::empty(0, 0));
+        let mut world = GenWorld::new(&mut chunks);
+
+        world.set_block(5, 64, 5, STONE);
+        world.set_block(5, 65, 5, TALL_GRASS);
+        assert_eq!(world.sky_light(5, 70, 5), 15, "地表以上全亮");
+        assert_eq!(world.sky_light(5, 65, 5), 15, "透光植物不衰减");
+        assert_eq!(world.sky_light(5, 64, 5), 0, "石头以下全黑");
+        assert_eq!(world.sky_light(5, 20, 5), 0);
+    }
+
+    #[test]
+    fn freezing_needs_cold_biome_and_still_water() {
+        use crate::level::generator::blocks::{STILL_WATER, WATER};
+        let mut chunks = HashMap::new();
+        chunks.insert((0, 0), Chunk::empty(0, 0));
+        let mut world = GenWorld::new(&mut chunks);
+
+        world.set_block(6, 62, 6, STILL_WATER);
+        // 默认 biome 0 是海洋（温度 0.5），不结冰
+        assert!(!world.should_freeze_ignore_neighbors(6, 62, 6));
+
+        world.set_biome(6, 6, crate::level::generator::biome::ICE_PLAINS, 0);
+        assert!(world.should_freeze_ignore_neighbors(6, 62, 6));
+
+        world.set_meta(6, 62, 6, 1);
+        assert!(!world.should_freeze_ignore_neighbors(6, 62, 6), "流水中 meta != 0 不结冰");
+
+        world.set_block(6, 62, 6, WATER);
+        world.set_meta(6, 62, 6, 0);
+        assert!(world.should_freeze_ignore_neighbors(6, 62, 6), "流动水也结冰");
     }
 }

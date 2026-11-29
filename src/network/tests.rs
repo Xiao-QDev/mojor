@@ -664,6 +664,18 @@ async fn login_returns_initial_sequence() {
 }
 
 #[tokio::test]
+async fn motd_online_count_counts_logged_in_players() {
+    let mut state = NetworkState::new(GAMEMODE_SURVIVAL);
+    assert_eq!(state.online_count(), 0);
+    assert_eq!(state.spawned_count(), 0);
+
+    state.handle_game_packet(addr(), &login_packet());
+    // MOTD 登录成功就计入 不等区块下发完成
+    assert_eq!(state.online_count(), 1);
+    assert_eq!(state.spawned_count(), 0);
+}
+
+#[tokio::test]
 async fn creative_mode_allows_flight() {
     let mut state = NetworkState::new(GAMEMODE_CREATIVE);
     let commands = state.handle_game_packet(addr(), &login_packet());
@@ -802,8 +814,8 @@ async fn everything_is_released_after_all_players_leave() {
 
     state.on_session_closed(0, &addr(), "Disconnected");
     // region 线程异步 按真实时间推进 轮询等到彻底清空 而不是数固定 tick
-    // 避免 CPU 争抢时固定窗口不够导致偶发失败
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    // 避免 CPU 争抢时固定窗口不够导致偶发失败（生成阶段变重后放宽到 5s）
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while (state.level.region_count() > 0 || !state.drops_by_region.is_empty())
         && std::time::Instant::now() < deadline
     {
@@ -811,7 +823,7 @@ async fn everything_is_released_after_all_players_leave() {
     }
 
     assert!(state.players.is_empty());
-    assert!(state.player_index.is_empty());
+    assert!(state.level.player_region(addr()).is_none());
     assert_eq!(state.level.region_count(), 0, "还有分片没退出");
     assert!(state.drops.is_empty());
     assert!(state.drops_by_region.is_empty(), "掉落物镜像没清干净");
@@ -825,13 +837,25 @@ async fn crossing_region_border_transfers_player() {
     let mut state = NetworkState::new(GAMEMODE_SURVIVAL);
     state.handle_game_packet(addr(), &login_packet());
     drain_by_peer(&mut state).await;
-    assert_eq!(state.player_index[&addr()], RegionId { x: 0, z: 0 });
+    assert_eq!(
+        state.level.player_region(addr()),
+        Some(RegionId { x: 0, z: 0 })
+    );
+
+    // 先走到边界内侧：视野兴趣会把目标分片按需建出来。
+    // MOVE 完全下沉到分片后 global 不再逐包预建落点分片。
+    state.handle_game_packet(addr(), &move_player(500.5, 5.0, 0.5));
+    pump(&mut state).await;
+    assert!(state.level.has_region(RegionId { x: 1, z: 0 }));
 
     // 512 是分片边界 走到右侧
     state.handle_game_packet(addr(), &move_player(513.5, 5.0, 0.5));
     pump(&mut state).await;
 
-    assert_eq!(state.player_index[&addr()], RegionId { x: 1, z: 0 });
+    assert_eq!(
+        state.level.player_region(addr()),
+        Some(RegionId { x: 1, z: 0 })
+    );
     assert_eq!(state.players[&addr()].position.0, 513.5);
     assert!(state.level.has_region(RegionId { x: 1, z: 0 }));
 
@@ -856,6 +880,101 @@ async fn owner_region_referenced_by_remote_player_is_kept() {
         state.level.has_region(neighbour),
         "被别的玩家视野引用的分片被误撤了"
     );
+}
+
+// 属主分片已被空闲回收时 跨界区块下发要按需重建属主 不能永远退回队列
+#[tokio::test]
+async fn border_chunk_delivery_recreates_removed_owner() {
+    // 显式视距 2：这个用例固定按 5x5 下发圈断言 不跟随默认视距变化
+    let mut state =
+        NetworkState::with_world(GAMEMODE_SURVIVAL, Level::new(), 0, 2, "world".to_string());
+    state.handle_game_packet(addr(), &login_packet());
+    // 出生点视野跨到负坐标 属主分片登录时已建好
+    let owner = RegionId { x: -1, z: 0 };
+    assert!(state.level.has_region(owner));
+    // 模拟生成过慢时视野边缘分片先被空闲回收
+    assert!(state.level.remove_region(owner));
+
+    let (chunks, _) = drain(&mut state).await;
+    assert!(
+        state.level.has_region(owner),
+        "跨界区块的属主分片没有按需重建"
+    );
+    assert_eq!(chunks.len(), 25, "跨界区块没有全部下发");
+}
+
+// 注入网络写通道后 region 直接下发区块，不再经过 global tick 收集
+#[tokio::test]
+async fn region_sends_chunks_directly_to_network_sink() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+    let mut state = NetworkState::new(GAMEMODE_SURVIVAL);
+    state.set_network_sink(tx);
+    state.handle_game_packet(addr(), &login_packet());
+
+    // 只从写通道收 不推 global tick：能收齐 25 块就证明是 region 直发。
+    // global 仍保留兜底消费（并发时可能抢到少量条目），这里不调用 tick。
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut chunks = 0usize;
+    while chunks < 25 {
+        while let Ok(cmd) = rx.try_recv() {
+            for packet in bodies(&cmd) {
+                if packet[0] == FULL_CHUNK_DATA {
+                    chunks += 1;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "区块没有直发到网络写通道：已收到 {chunks}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 事件仍回 global region：队列清空后补出生状态
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ids = packet_ids(&state.tick().await);
+        if ids.contains(&PLAY_STATUS) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "直发模式下 chunks_complete 事件没有回到 global region"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// 入站包异步投递：分片消费后把回包直接发到写通道，主线程不再同步等待
+#[tokio::test]
+async fn async_packet_reply_goes_directly_to_network_sink() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    let mut state = NetworkState::new(GAMEMODE_SURVIVAL);
+    state.set_network_sink(tx);
+    state.handle_game_packet(addr(), &login_packet());
+
+    let commands = state.handle_game_packet(addr(), &request_radius(4));
+    assert!(
+        packet_ids(&commands).is_empty(),
+        "异步模式不应同步返回分片回包"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        while let Ok(cmd) = rx.try_recv() {
+            if bodies(&cmd)
+                .iter()
+                .any(|packet| packet[0] == CHUNK_RADIUS_UPDATE)
+            {
+                return;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "半径回包没有从分片直发到写通道"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 // 空闲分片上报后由 global region 撤掉 再用到时按需重建
@@ -939,7 +1058,7 @@ async fn region_with_players_is_not_stopped() {
     state.handle_game_packet(addr(), &login_packet());
     drain_by_peer(&mut state).await;
 
-    let player_region = state.player_index[&addr()];
+    let player_region = state.level.player_region(addr()).expect("登录后应有归属");
     assert!(state.level.has_region(player_region));
     pump(&mut state).await;
     assert!(
@@ -1009,7 +1128,9 @@ async fn client_radius_is_capped_by_config() {
 // 不依赖客户端请求 登录后由 tick 分批下发视野圈 最后补出生状态
 #[tokio::test]
 async fn login_queues_chunks_and_spawn_over_ticks() {
-    let mut state = NetworkState::new(GAMEMODE_SURVIVAL);
+    // 显式视距 2：断言固定为 5x5 下发圈
+    let mut state =
+        NetworkState::with_world(GAMEMODE_SURVIVAL, Level::new(), 0, 2, "world".to_string());
     state.handle_game_packet(addr(), &login_packet());
 
     let (chunks, tail) = drain(&mut state).await;
@@ -1040,8 +1161,9 @@ async fn login_queues_chunks_and_spawn_over_ticks() {
     let len = i32::from_be_bytes([first[10], first[11], first[12], first[13]]);
     assert_eq!(len as usize, first.len() - 14);
 
-    // 队列清空后不再产生下行
-    assert!(state.tick().await.is_empty());
+    // 队列清空后不再产生下行(周期性的 SetTime 是背景噪声 不算队列产出)
+    let leftover = packet_ids(&state.tick().await);
+    assert!(leftover.is_empty(), "队列清空后仍有下行：{leftover:?}");
 }
 
 // 视野跨出分片边界时 那几块也要带真实地形 不能发空区块
@@ -1075,7 +1197,9 @@ async fn chunk_radius_request_only_updates_radius() {
 // 走出初始 5x5 后只补新进入视野的区块 已发过的不重复发
 #[tokio::test]
 async fn moving_streams_new_chunks_only() {
-    let mut state = NetworkState::new(GAMEMODE_SURVIVAL);
+    // 显式视距 2：断言固定为 5x5 下发圈
+    let mut state =
+        NetworkState::with_world(GAMEMODE_SURVIVAL, Level::new(), 0, 2, "world".to_string());
     state.handle_game_packet(addr(), &login_packet());
 
     // 先吐完初始 25 个区块与出生状态
@@ -1623,6 +1747,7 @@ async fn spawn_point_lands_on_land_rtg() {
     let packets = crate::network::login::login_sequence(
         &login,
         GAMEMODE_SURVIVAL,
+        crate::network::protocol::set_difficulty::NORMAL,
         1337,
         block,
         (x as f32 + 0.5, y as f32, z as f32 + 0.5),
@@ -1961,8 +2086,8 @@ async fn tp_across_region_updates_ownership() {
     pump_until(&mut state, |ids| ids.contains(&MOVE_PLAYER)).await;
 
     assert_eq!(
-        state.player_index[&alice],
-        crate::level::region::RegionId { x: 1, z: 0 }
+        state.level.player_region(alice),
+        Some(crate::level::region::RegionId { x: 1, z: 0 })
     );
     assert_eq!(state.players[&alice].position, (600.0, 20.0, 5.0));
 

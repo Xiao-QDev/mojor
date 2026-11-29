@@ -1,5 +1,5 @@
 use crate::error::{Error, Result};
-use crate::network::protocol::pid::USE_ITEM;
+use crate::network::protocol::pid::{CURRENT_PROTOCOL, USE_ITEM};
 use crate::utils::binary::BinaryReader;
 
 // 客户端点击方块 服务器据此在相邻格放方块
@@ -23,6 +23,12 @@ impl UseItemPacket {
     // 0xaa | x y z(i32) | face(u8) | 三个命中点(f32) | 三个玩家坐标(f32)
     //      | slot(i32) | 手持物品槽
     pub fn decode(buf: &[u8]) -> Result<Self> {
+        Self::decode_with_protocol(buf, CURRENT_PROTOCOL)
+    }
+
+    // 0.14.0 / 0.14.1 / 0.14.2（协议 45/46/60）在玩家坐标之后**没有** slot 字段，
+    // 照 Genisys UseItemPacket::decodeAdditional 只在 >= 70 时读取。
+    pub fn decode_with_protocol(buf: &[u8], protocol: i32) -> Result<Self> {
         let mut r = BinaryReader::new(buf);
         let pid = r.get_u8()?;
         if pid != USE_ITEM {
@@ -40,7 +46,11 @@ impl UseItemPacket {
         for _ in 0..3 {
             r.get_f32()?;
         }
-        let slot = r.get_i32()?;
+        let slot = if protocol >= CURRENT_PROTOCOL {
+            r.get_i32()?
+        } else {
+            -1
+        };
 
         let item_id = r.get_u16()? as i16;
         let (item_count, item_damage) = if item_id <= 0 {

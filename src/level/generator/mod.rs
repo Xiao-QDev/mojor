@@ -18,9 +18,9 @@ pub mod world;
 #[allow(dead_code)]
 mod spline;
 
-// 兼容旧的扁平路径：generator::terrain / genlayer / mcpe_noise / populator
+// 兼容旧的扁平路径：generator::terrain / genlayer / mcpe_noise
 // 外部调用点（level.rs、chunk_manager.rs、network/tests.rs 等）不用改。
-pub use vanilla::{genlayer, mcpe_noise, populator, terrain};
+pub use vanilla::{genlayer, mcpe_noise, terrain};
 
 use std::collections::HashMap;
 

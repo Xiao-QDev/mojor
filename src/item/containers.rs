@@ -137,29 +137,29 @@ impl ContainerState {
         let can_smelt = self.can_smelt(manager);
 
         // 燃料烧完且还能烧 就吃一格新燃料 照 Nukkit checkFuel
-        if self.burn_time == 0 && can_smelt.is_some() {
-            if let Some(mut fuel) = self.fuel_item() {
-                if let Some(ticks) = fuel_ticks(fuel.id) {
-                    self.max_time = ticks;
-                    self.burn_time = ticks;
-                    fuel.count = fuel.count.saturating_sub(1);
-                    let remaining = if fuel.count == 0 { None } else { Some(fuel) };
-                    self.slots[1] = remaining;
-                    changes.push(SlotChange::Fuel(remaining.unwrap_or(ItemStack {
-                        id: 0,
-                        count: 0,
-                        damage: 0,
-                    })));
-                }
-            }
+        if self.burn_time == 0
+            && can_smelt.is_some()
+            && let Some(mut fuel) = self.fuel_item()
+            && let Some(ticks) = fuel_ticks(fuel.id)
+        {
+            self.max_time = ticks;
+            self.burn_time = ticks;
+            fuel.count = fuel.count.saturating_sub(1);
+            let remaining = if fuel.count == 0 { None } else { Some(fuel) };
+            self.slots[1] = remaining;
+            changes.push(SlotChange::Fuel(remaining.unwrap_or(ItemStack {
+                id: 0,
+                count: 0,
+                damage: 0,
+            })));
         }
 
         if self.burn_time > 0 {
             self.burn_time -= 1;
-            if can_smelt.is_some() {
+            if let Some(product) = can_smelt {
                 self.cook_time += 1;
                 if self.cook_time >= COOK_TICKS {
-                    self.finish_smelt(can_smelt.unwrap(), &mut changes);
+                    self.finish_smelt(product, &mut changes);
                     self.cook_time -= COOK_TICKS;
                 }
             } else {
@@ -185,11 +185,9 @@ impl ContainerState {
         if self.kind != KIND_FURNACE {
             return Vec::new();
         }
-        let burn_bar = if self.max_time == 0 {
-            0
-        } else {
-            self.burn_time * BURN_BAR / self.max_time
-        };
+        let burn_bar = (self.burn_time * BURN_BAR)
+            .checked_div(self.max_time)
+            .unwrap_or(0);
         vec![
             ContainerSetDataPacket {
                 window_id: self.window_id,
@@ -254,6 +252,25 @@ impl ContainerRegistry {
 
     pub fn pos_of(&self, addr: std::net::SocketAddr) -> Option<BlockPos> {
         self.opened.get(&addr).copied()
+    }
+
+    // 某容器的所有观察者（可能分散在多个分片）
+    pub fn viewers(&self, pos: BlockPos) -> Vec<std::net::SocketAddr> {
+        self.opened
+            .iter()
+            .filter(|(_, p)| **p == pos)
+            .map(|(addr, _)| *addr)
+            .collect()
+    }
+
+    // 方块被挖掉：删掉容器状态并返回需要关窗的观察者
+    pub fn remove(&mut self, pos: BlockPos) -> Vec<std::net::SocketAddr> {
+        self.blocks.remove(&pos);
+        let viewers = self.viewers(pos);
+        for addr in &viewers {
+            self.opened.remove(addr);
+        }
+        viewers
     }
 
     // 客户端拖动容器槽位

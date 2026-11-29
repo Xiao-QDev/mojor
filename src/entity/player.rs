@@ -13,6 +13,7 @@ use crate::network::protocol::entity_data::Metadata;
 use crate::network::protocol::item::ItemStack;
 use crate::network::protocol::login::Skin;
 use crate::network::protocol::player_list::PlayerListEntry;
+use crate::network::protocol::pid::CURRENT_PROTOCOL;
 
 #[derive(Clone)]
 pub struct PlayerState {
@@ -25,6 +26,8 @@ pub struct PlayerState {
     pub(crate) skin: Skin,
     // 区块队列清空后由 region 通知 再补出生状态
     pub(crate) spawn_pending: bool,
+    // 会话协商协议号 45/46/60/70；region 线程据此选择入站包布局
+    pub(crate) protocol: i32,
     pub(crate) position: (f32, f32, f32),
     pub(crate) yaw: f32,
     pub(crate) pitch: f32,
@@ -34,6 +37,25 @@ pub struct PlayerState {
     pub(crate) hotbar: Vec<i32>,
     pub(crate) sneaking: bool,
     pub(crate) sprinting: bool,
+    // 当前选中的背包槽位(0-26) 手持物品 由 UseItem 的 slot 字段上报
+    pub(crate) held_slot: usize,
+    // 玩家生命值 0-20 下落方块砸落伤害用 默认满血
+    pub(crate) health: i32,
+    // 饥饿系统 对齐 MCPE 0.14.1 Player::HUNGER/SATURATION/EXHAUSTION
+    // hunger/saturation 0..20 exhaustion 0..4 超过 4 扣一格饥饿
+    pub(crate) hunger: f32,
+    pub(crate) saturation: f32,
+    pub(crate) exhaustion: f32,
+    // 当前游戏模式 0 生存 1 创造 用于饥饿/耐久只在生存生效
+    pub(crate) gamemode: u8,
+    // 世界难度 0 和平 1 简单 2 普通 3 困难 饿死判定用
+    pub(crate) difficulty: i32,
+    // 吃完食物后的冷却 tick 防止一次 USE_ITEM 动画重复触发
+    pub(crate) eat_cooldown: u32,
+    // 活跃药水效果
+    pub(crate) effects: crate::entity::effect::Effects,
+    // 效果结算用的 tick 计数
+    pub(crate) effect_tick: u32,
 }
 
 impl Default for PlayerState {
@@ -50,6 +72,7 @@ impl Default for PlayerState {
                 data: Bytes::new(),
             },
             spawn_pending: false,
+            protocol: CURRENT_PROTOCOL,
             position: SPAWN_POSITION,
             yaw: 0.0,
             pitch: 0.0,
@@ -58,6 +81,17 @@ impl Default for PlayerState {
             hotbar: (0..9).map(|slot| slot + 9).collect(),
             sneaking: false,
             sprinting: false,
+            held_slot: 9, // 默认选中快捷栏第一格
+            health: 20,
+            // 原版初始满饥饿 饱和 5 疲劳 0
+            hunger: crate::item::food::MAX_FOOD,
+            saturation: crate::item::food::START_SATURATION,
+            exhaustion: 0.0,
+            gamemode: 0,
+            difficulty: 2,
+            eat_cooldown: 0,
+            effects: crate::entity::effect::Effects::new(),
+            effect_tick: 0,
         }
     }
 }
@@ -175,6 +209,31 @@ pub const FLAG_SNEAKING: u8 = 0x02;
 pub const FLAG_SPRINTING: u8 = 0x08;
 
 impl PlayerState {
+    // 手持物品(选中槽) 的拷贝
+    pub(crate) fn held_item(&self) -> Option<ItemStack> {
+        self.inventory.get(self.held_slot).copied().flatten()
+    }
+
+    // 对选中槽的工具施加 1 点耐久 返回 true 表示工具状态有变化需要同步背包
+    pub(crate) fn damage_held_tool(&mut self) -> bool {
+        let Some(item) = self.held_item() else {
+            return false;
+        };
+        let Some(next) = crate::item::tools::damage_one(item.damage, item.id) else {
+            // 耐久耗尽 损坏消失
+            if self.held_slot < self.inventory.len() {
+                self.inventory[self.held_slot] = None;
+            }
+            return true;
+        };
+        if self.held_slot < self.inventory.len() {
+            if let Some(slot) = self.inventory[self.held_slot].as_mut() {
+                slot.damage = next;
+            }
+        }
+        true
+    }
+
     // 姿态标志 客户端据此渲染下蹲与疾跑
     pub(crate) fn entity_flags(&self) -> u8 {
         let mut flags = 0;
@@ -355,14 +414,27 @@ impl PlayerView {
 
     // 排队以 center 为中心视野内的区块 下发圈之外照不到 已经下发过的跳过
     pub(crate) fn queue_around(&mut self, center: (i32, i32), radius: i32) {
+        // 由近到远排队：出生区块先下发，客户端的加载界面不用等整个视距
+        // 生成完；视距大时其余区块继续流式补齐。
+        let mut fresh = Vec::new();
         for chunk_x in center.0 - radius..=center.0 + radius {
             for chunk_z in center.1 - radius..=center.1 + radius {
                 if !within_view_distance(center, (chunk_x, chunk_z), radius) {
                     continue;
                 }
-                if self.sent_chunks.insert((chunk_x, chunk_z)) {
-                    self.pending_chunks.push_back((chunk_x, chunk_z));
+                if !self.sent_chunks.contains(&(chunk_x, chunk_z)) {
+                    fresh.push((chunk_x, chunk_z));
                 }
+            }
+        }
+        fresh.sort_by_key(|&(x, z)| {
+            let dx = (x - center.0) as i64;
+            let dz = (z - center.1) as i64;
+            dx * dx + dz * dz
+        });
+        for position in fresh {
+            if self.sent_chunks.insert(position) {
+                self.pending_chunks.push_back(position);
             }
         }
         // 视野外留两圈缓冲之外的已下发记录直接丢掉

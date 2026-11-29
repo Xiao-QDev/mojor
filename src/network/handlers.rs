@@ -5,15 +5,16 @@ use tracing::warn;
 use crate::entity::{PlayerData, RegionPlayer, assign_uuid};
 use crate::level::actor::RegionEvent;
 use crate::level::region::RegionId;
-use crate::network::protocol::container::ContainerOpenPacket;
-use crate::network::protocol::container_set_content::ContainerSetContentPacket;
+use crate::network::protocol::entity_event::{
+    ENTITY_EVENT_HURT, EntityEventPacket, SetHealthPacket,
+};
 use crate::network::protocol::item::ItemStack;
 use crate::network::protocol::level_event::LevelEventPacket;
 use crate::network::protocol::login::LoginPacket;
 use crate::network::protocol::update_block::UpdateBlockPacket;
 
 use super::broadcast::reply;
-use super::login::{login_sequence, protocol_accepted};
+use super::login::{client_protocol, login_sequence, protocol_accepted};
 use super::{GAMEMODE_CREATIVE, NetworkState, SendCmd};
 
 impl NetworkState {
@@ -37,6 +38,7 @@ impl NetworkState {
         let bodies = login_sequence(
             &login,
             self.gamemode,
+            self.difficulty,
             self.seed,
             spawn_block,
             spawn_position,
@@ -57,34 +59,25 @@ impl NetworkState {
         state.logged_in = true;
         state.eid = eid;
         state.uuid = uuid;
+        let protocol = client_protocol(&login);
         state.username = login.username;
         state.skin = login.skin;
+        state.protocol = protocol;
+        state.gamemode = self.gamemode;
+        state.difficulty = self.difficulty;
         state.position = spawn_position;
         if let Some(data) = saved {
             data.apply_to(state);
         }
         // 区块队列由 region 线程自己推进 这里只把视图交过去
         state.spawn_pending = accepted;
-        let player_position = state.position;
         let snapshot = state.clone();
         // 登录完成 放开这条连接的下行 旧会话在途的残包在此之前已被丢弃
         out.push(SendCmd::SessionReady { addr });
         out.push(reply(addr, bodies));
 
         if accepted {
-            self.player_index.insert(
-                addr,
-                RegionId::of_block(
-                    player_position.0.floor() as i32,
-                    player_position.2.floor() as i32,
-                ),
-            );
-            // 手电筒点亮 出生区块当距离场的源 照搬 DistanceManager.addPlayer
-            let chunk = (
-                player_position.0.floor() as i32 >> 4,
-                player_position.2.floor() as i32 >> 4,
-            );
-            self.chunk_tracker.add_player(addr, chunk);
+            // 归属表与视野兴趣都由 Level/属主分片维护，登录只需把玩家交给分片
             self.level
                 .join(addr, RegionPlayer::new(snapshot, view_distance));
             // 进入即存一次 登录时就写出 playerdata/<uuid>.dat
@@ -133,21 +126,7 @@ impl NetworkState {
                 for &(bx, by, bz, bid, bmeta) in &cells {
                     out.extend(self.broadcast_destroy(bx, by, bz, bid, bmeta));
                 }
-                // 容器方块被挖掉 容器内容与打开关联都要一起清
-                // 否则残留状态还会被 tick 甚至往空气里写方块
-                if matches!(block_id, 61 | 62 | 58 | 84 | 86 | 116 | 117 | 118) {
-                    self.containers.blocks.remove(&(x, y, z));
-                    let viewers: Vec<std::net::SocketAddr> = self
-                        .containers
-                        .opened
-                        .iter()
-                        .filter(|(_, pos)| **pos == (x, y, z))
-                        .map(|(a, _)| *a)
-                        .collect();
-                    for viewer in viewers {
-                        self.containers.close(viewer);
-                    }
-                }
+                // 容器内容与关窗由方块属主分片在挖掉时处理
                 // 掉落物交给方块属主分片生成 创造模式没有掉落
                 // 按 Nukkit Block::getDrops 换算 有些方块状态位不能带进物品 damage
                 if self.gamemode & GAMEMODE_CREATIVE == 0 {
@@ -175,10 +154,20 @@ impl NetworkState {
                 self.drops_by_region.insert(region, drops);
                 self.drops = self.drops_by_region.values().flatten().cloned().collect();
             }
-            RegionEvent::PlayerRegion { addr, region, state } => {
-                // 分片接管完了 归属表和位置镜像一起更新
-                self.player_index.insert(addr, region);
-                self.players.insert(addr, *state);
+            RegionEvent::PlayerRegion { addr, state, .. } => {
+                // 归属已由接管分片就地写进共享表 这里只同步位置镜像
+                if let Some(slot) = self.players.get_mut(&addr) {
+                    *slot = *state;
+                }
+            }
+            RegionEvent::PlayersSync { players } => {
+                // 异步包处理后的状态回写：只更新仍然在线的玩家，
+                // 避免下线后迟到的回写把镜像重新插回来
+                for (peer, state) in players {
+                    if let Some(slot) = self.players.get_mut(&peer) {
+                        *slot = state;
+                    }
+                }
             }
             RegionEvent::Health { health } => {
                 // 只存快照 分片退出后由 RegionIdle 顺手清掉
@@ -186,15 +175,29 @@ impl NetworkState {
                     .insert(RegionId { x: health.region.0, z: health.region.1 }, health);
             }
             RegionEvent::RegionIdle { region } => {
-                // 还有玩家归属这里就不撤 分片退出后下次用到会按需重建
-                if !self.player_index.values().any(|&id| id == region) {
-                    if self.level.remove_region(region) {
-                        // 分片没了 它的掉落物与健康快照也要一起清掉
-                        self.region_health.remove(&region);
-                        self.drops_by_region.remove(&region);
-                        self.drops = self.drops_by_region.values().flatten().cloned().collect();
-                    }
+                // 还有玩家归属这里就不撤；别的玩家的视野跨到这片区域也不能撤，
+                // 否则跨界区块的属主分片会在生成较慢时先被回收，下发只能反复退队列。
+                let referenced = self.level.region_has_player(region)
+                    || self.players.values().any(|state| {
+                        let cx = (state.position.0.floor() as i32) >> 4;
+                        let cz = (state.position.2.floor() as i32) >> 4;
+                        let ((min_x, min_z), (max_x, max_z)) = region.chunk_bounds();
+                        let reach = self.view_distance;
+                        min_x <= cx + reach
+                            && max_x >= cx - reach
+                            && min_z <= cz + reach
+                            && max_z >= cz - reach
+                    });
+                if !referenced && self.level.remove_region(region) {
+                    // 分片没了 它的掉落物与健康快照也要一起清掉
+                    self.region_health.remove(&region);
+                    self.drops_by_region.remove(&region);
+                    self.drops = self.drops_by_region.values().flatten().cloned().collect();
                 }
+            }
+            RegionEvent::EnsureRegion { region } => {
+                // 跨界区块点名要这个属主 空闲回收过的分片在这里重建
+                self.level.ensure_region(region);
             }
             RegionEvent::DoorToggled {
                 addr: _,
@@ -208,59 +211,6 @@ impl NetworkState {
                 out.extend(self.broadcast_block(x, y, z, id, meta));
                 let sound = LevelEventPacket::sound_door(x, y, z).encode();
                 out.extend(self.broadcast_level_event(x, y, z, sound));
-            }
-            RegionEvent::ContainerOpen {
-                addr,
-                window_id: _,
-                kind,
-                slots: _,
-                x,
-                y,
-                z,
-                meta,
-            } => {
-                // 按坐标取已存的容器 关窗再开内容还在
-                // 窗口 id 由注册表分配 同一个容器重复点击不再重发 open 只刷新内容
-                let (state, already) = self.containers.open(addr, (x, y, z), kind, meta);
-                let window_id = state.window_id;
-                let mut bodies = Vec::new();
-                if !already {
-                    bodies.push(
-                        ContainerOpenPacket {
-                            window_id,
-                            kind,
-                            slots: state.slots.len() as u16,
-                            x,
-                            y,
-                            z,
-                            entity_id: -1,
-                        }
-                        .encode(),
-                    );
-                }
-                bodies.push(
-                    ContainerSetContentPacket {
-                        window_id,
-                        slots: state.slots.clone(),
-                        hotbar: Vec::new(),
-                    }
-                    .encode(),
-                );
-                // 熔炉进度条 ContainerSetData 先不发 0.14 客户端收到会整进程闪退
-                // 烧制逻辑照常跑 产物/燃料靠上面的 ContainerSetContent 与槽位更新同步
-                let _ = kind;
-                out.push(reply(addr, bodies));
-            }
-            RegionEvent::ContainerSlot {
-                addr,
-                window_id: _,
-                slot,
-                item,
-            } => {
-                self.containers.set_slot(addr, slot, item);
-            }
-            RegionEvent::ContainerClosed { addr } => {
-                self.containers.close(addr);
             }
             RegionEvent::BlockPlaced {
                 addr,
@@ -300,12 +250,60 @@ impl NetworkState {
                     ));
                 }
             }
+            // 液体流动/重力方块下落等服务端自发改动 只广播给所有人 不碰背包/掉落
+            RegionEvent::BlockChanged { cells } => {
+                for cell in cells {
+                    out.extend(self.broadcast_block(cell.x, cell.y, cell.z, cell.id, cell.meta));
+                }
+            }
+            RegionEvent::FallRequested { x, y, z, id, meta } => {
+                // 重力方块失去支撑 global 这里分配 eid 再回投给属主分片生成实体
+                let eid = self.next_eid;
+                self.next_eid += 1;
+                let creative = self.gamemode & GAMEMODE_CREATIVE != 0;
+                self.level.add_falling_block(x, y, z, eid, id, meta, creative);
+            }
+            RegionEvent::FallingBlockDropped { x, y, z, id, meta, creative } => {
+                // 原版 FallingBlock 落地失败时 spawnAtLocation: 变回掉落物
+                // 创造模式不出掉落 与挖掘掉落逻辑一致
+                if !creative {
+                    for drop in crate::item::drops::drops_for(id, meta, x, y, z) {
+                        let eid = self.next_eid;
+                        self.next_eid += 1;
+                        self.level.add_drop(x, z, eid, drop, (x, y, z));
+                    }
+                }
+            }
+            RegionEvent::LaunchProjectile { kind, position, direction, speed } => {
+                // 投掷物实体由抛出点分片生成 global 这里分配全局唯一 eid
+                let eid = self.next_eid;
+                self.next_eid += 1;
+                self.level.launch_projectile(eid, kind, position, direction, speed);
+            }
+            RegionEvent::DamagePlayer { addr, damage } => {
+                // 下落方块砸中 扣血并下发 SetHealth 受击动画给附近所有玩家
+                let victim = self.players.get_mut(&addr).map(|state| {
+                    state.health = (state.health - damage).max(0);
+                    (state.health, state.eid, state.position)
+                });
+                if let Some((health, eid, position)) = victim {
+                    out.push(reply(addr, vec![SetHealthPacket { health }.encode()]));
+                    let hurt = EntityEventPacket { eid, event: ENTITY_EVENT_HURT }.encode();
+                    out.extend(self.broadcast_at(
+                        position.0.floor() as i32,
+                        position.1.floor() as i32,
+                        position.2.floor() as i32,
+                        vec![hurt],
+                        None,
+                    ));
+                }
+            }
         }
     }
 
     // global region 改过玩家状态后回写分片 保持权威与镜像一致
     fn sync_player(&mut self, addr: SocketAddr, state: crate::entity::PlayerState) {
-        let Some(&id) = self.player_index.get(&addr) else {
+        let Some(id) = self.level.player_region(addr) else {
             return;
         };
         self.level.sync_player(addr, id, state);

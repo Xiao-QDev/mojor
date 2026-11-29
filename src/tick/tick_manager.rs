@@ -1,4 +1,6 @@
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,6 +25,7 @@ pub const SYNC_INTERVAL: Duration = Duration::from_secs(12);
 pub async fn run(
     mut net_rx: mpsc::Receiver<NetEvent>,
     cmd_tx: mpsc::Sender<SendCmd>,
+    online_count: Arc<AtomicUsize>,
     gamemode: u8,
     storage: ChunkLoader,
     generator: Generator,
@@ -42,6 +45,8 @@ pub async fn run(
     let mut tick_count: u64 = 0;
     // 每拍开始的时间戳 gap 与 MSPT 都从这里算 统计口径见 tick::metrics
     let mut last_tick = Instant::now();
+    // tick 边界之外处理网络事件的耗时 计入下一拍的 MSPT
+    let mut off_tick_work = Duration::ZERO;
     let mut pending: Vec<NetEvent> = Vec::with_capacity(64);
     let mut network = NetworkState::with_loader(
         gamemode,
@@ -53,6 +58,10 @@ pub async fn run(
         world_name,
     );
     network.set_max_players(max_players);
+    // OP 名单与 server.toml 同级 用相对路径 控制台无条件 OP 可作引导
+    network.load_ops("op.txt");
+    // region 产出的下行直接走这条写通道 不再等主循环逐条展开
+    network.set_network_sink(cmd_tx.clone());
 
     // 控制台命令 照搬 Nukkit CommandReader: 独立线程读 stdin 不阻塞 tokio
     // TTY 下支持 Tab 自动补全与行编辑(见 crate::console)
@@ -95,32 +104,7 @@ pub async fn run(
                 }
 
                 for evt in &pending {
-                    match evt {
-                        NetEvent::SessionOpened { id, addr, .. } => {
-                            network.on_session_opened(*id, addr);
-                        }
-                        NetEvent::SessionClosed { id, addr, reason } => {
-                            // 旧会话退役时新连接可能已经接管该端点 按 id 判断归属
-                            for cmd in network.on_session_closed(*id, addr, reason) {
-                                let _ = cmd_tx.try_send(cmd);
-                            }
-                        }
-                        NetEvent::GamePacket { id, addr, payload } => {
-                            // 旧会话的残留包丢弃 不能打进新会话
-                            if !network.session_matches(*id, addr) {
-                                continue;
-                            }
-                            for cmd in network.handle_game_packet(*addr, payload) {
-                                match cmd {
-                                    // 玩家聊天的服务端镜像 直接打到控制台 不发给 RakNet
-                                    SendCmd::Console(line) => info!("{line}"),
-                                    other => {
-                                        let _ = cmd_tx.try_send(other);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    handle_net_event(&mut network, &cmd_tx, evt);
                 }
 
                 // 网络状态机的周期工作 目前是分批下发区块
@@ -136,7 +120,20 @@ pub async fn run(
                 // 系统性能采样在 tick::os 的独立线程里跑 主循环不参与
 
                 // 本拍耗时就是 MSPT 到这里本拍的活干完了 后面等的是下一拍的空闲
-                network.record_tick(gap, last_tick.elapsed());
+                network.record_tick(gap, last_tick.elapsed() + off_tick_work);
+                off_tick_work = Duration::ZERO;
+            }
+            // 网络事件到达即处理，不再等 tick 边界批量取出
+            maybe = net_rx.recv() => {
+                match maybe {
+                    Some(evt) => {
+                        let started = Instant::now();
+                        handle_net_event(&mut network, &cmd_tx, &evt);
+                        off_tick_work += started.elapsed();
+                    }
+                    // RakNet 事件通道关闭说明服务端 socket 已退出
+                    None => break 'main,
+                }
             }
             Some(line) = console_rx.recv() => {
                 let output = network.run_command(&line);
@@ -169,6 +166,9 @@ pub async fn run(
             }
         }
 
+        // MOTD 人数在这里统一刷新 UDP 只读计数 不把 RakNet 会话数当在线玩家
+        online_count.store(network.online_count(), Ordering::Relaxed);
+
         // stop 命令从控制台或玩家触发 据此优雅停机
         if network.is_shutdown_requested() {
             break 'main;
@@ -186,6 +186,36 @@ pub async fn run(
     let _ = network.sync_world();
 
     Ok(())
+}
+
+// 单个网络事件的落地。到达即调用，不再等 tick 边界批量处理。
+fn handle_net_event(network: &mut NetworkState, cmd_tx: &mpsc::Sender<SendCmd>, evt: &NetEvent) {
+    match evt {
+        NetEvent::SessionOpened { id, addr, .. } => {
+            network.on_session_opened(*id, addr);
+        }
+        NetEvent::SessionClosed { id, addr, reason } => {
+            // 旧会话退役时新连接可能已经接管该端点 按 id 判断归属
+            for cmd in network.on_session_closed(*id, addr, reason) {
+                let _ = cmd_tx.try_send(cmd);
+            }
+        }
+        NetEvent::GamePacket { id, addr, payload } => {
+            // 旧会话的残留包丢弃 不能打进新会话
+            if !network.session_matches(*id, addr) {
+                return;
+            }
+            for cmd in network.handle_game_packet(*addr, payload) {
+                match cmd {
+                    // 玩家聊天的服务端镜像 直接打到控制台 不发给 RakNet
+                    SendCmd::Console(line) => info!("{line}"),
+                    other => {
+                        let _ = cmd_tx.try_send(other);
+                    }
+                }
+            }
+        }
+    }
 }
 
 

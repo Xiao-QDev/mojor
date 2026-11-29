@@ -2,59 +2,76 @@
 // 高度场用 5×17×5 网格（世界高 128），密度公式见 example/mcpe_reader/je164.py
 use crate::level::generator::biome;
 use crate::level::generator::genlayer::BiomeGen;
-use crate::level::generator::blocks::{AIR, BEDROCK, STILL_WATER, STONE};
+use crate::level::generator::blocks::{AIR, STILL_WATER, STONE};
 use crate::level::generator::mcpe_noise::NoiseStack;
-use crate::level::generator::noise::{Noise, NoiseKind};
-use crate::level::generator::populator::{self, caves, ore};
-use crate::level::generator::random::NukkitRandom;
 use crate::level::generator::world::GenWorld;
+
+use super::mcpe_random::McpeRandom;
+use super::population::decorator::DecoState;
+use super::population::{biome_config, biome_surface};
 
 pub const SEA_LEVEL: i32 = 62;
 pub const BEDROCK_DEPTH: i32 = 5;
 
 // JE 1.6.4 的 scale 三元组（aet.java:217-223）
-const S_MAIN: (f64, f64, f64) = (684.412 / 80.0, 684.412 / 160.0, 684.412 / 80.0);
-const S_LIMIT: (f64, f64, f64) = (684.412, 684.412, 684.412);
-// MCPE 的 C++ 版 2D 噪声实测按 y=0 / yScale=0.5 处理（Java 的 y=10 语义不适用，
-// 试过 y=10 + yScale=1.0 会把 RMSE 从 2.47 拉到 4.37）
-const S_DEPTH: (f64, f64, f64) = (200.0, 200.0, 0.5);
+const S_MAIN: (f32, f32, f32) = (684.412 / 80.0, 684.412 / 160.0, 684.412 / 80.0);
+// MCPE 的 lperlinNoise1 用 yScale 855.515，lperlinNoise2 用 684.412（不对称）
+const S_MIN: (f32, f32, f32) = (684.412, 855.515, 684.412);
+const S_MAX: (f32, f32, f32) = (684.412, 684.412, 684.412);
+// MCPE 的 depthNoise 走 2D 快速路径（ySize==1），只用到 x/z scale
+const S_DEPTH: (f32, f32, f32) = (200.0, 1.0, 200.0);
 
-/// biome 的 depth / scale（acq.java:7-29，另加 1.7 的 24/25）
-fn biome_de(id: u8) -> (f64, f64) {
-    match id {
-        0 => (-1.0, 0.4),
-        1 => (0.1, 0.3),
-        2 => (0.1, 0.2),
-        3 => (0.3, 1.5),
-        4 => (0.1, 0.3),
-        5 => (0.1, 0.4),
-        6 => (-0.2, 0.1),
-        7 => (-0.5, 0.0),
-        10 => (-1.0, 0.5),
-        11 => (-0.5, 0.0),
-        12 => (0.1, 0.3),
-        13 => (0.3, 1.3),
-        14 => (0.2, 1.0),
-        15 => (-1.0, 0.1),
-        16 => (0.0, 0.1),
-        17 => (0.3, 0.8),
-        18 => (0.3, 0.7),
-        19 => (0.3, 0.8),
-        20 => (0.2, 0.3),
-        21 => (0.2, 0.4),
-        22 => (1.8, 0.5),
-        24 => (-1.8, 0.1),
-        25 => (0.1, 0.8),
-        _ => (0.1, 0.3),
+/// `RandomLevelSource` 构造函数里预计算的 5×5 双线性权重
+fn biome_weights() -> [[f32; 5]; 5] {
+    let mut w = [[0.0f32; 5]; 5];
+    for i in -2i32..=2 {
+        for j in -2i32..=2 {
+            w[(i + 2) as usize][(j + 2) as usize] =
+                10.0 / (((i * i + j * j) as f32) + 0.2).sqrt();
+        }
     }
+    w
+}
+
+/// biome 的 depth / scale：直接取 `biome_config`（MCPE `initBiomes` 的 `HEIGHTS_*`）
+fn biome_de(id: u8) -> (f32, f32) {
+    let cfg = biome_config::get(id);
+    (cfg.depth, cfg.scale)
 }
 
 pub struct TerrainGenerator {
     seed: u32,
     stack: NoiseStack,
     biomes: BiomeGen,
-    caves: Noise,
-    random: NukkitRandom,
+    /// `data.random`：按 `x * 341872712 + z * 132899541` 播种，地表层唯一随机源
+    random: McpeRandom,
+    /// 群系级地表噪声（沼泽草色噪声、Mesa 色带与柱状岩）
+    surface_noise: biome_surface::SurfaceNoise,
+    /// 跨区块保留的装饰器状态（Plains/Sunflower 的花/草数量）
+    deco_state: DecoState,
+    /// `MineshaftFeature::cachedStructures`：候选起点缓存
+    /// 起点只依赖坐标与种子，缓存只是避免相邻区块重复递归生成
+    mineshaft_starts: std::collections::HashMap<
+        (i32, i32),
+        Option<super::population::structures::mineshaft::Start>,
+    >,
+    /// `VillageFeature::cachedStructures`：候选村庄缓存（含“无结构”负结果）
+    villages: std::collections::HashMap<
+        (i32, i32),
+        Option<super::population::structures::village::Village>,
+    >,
+    /// `RandomScatteredLargeFeature::cachedStructures`：金字塔/女巫小屋缓存
+    scattered_starts: std::collections::HashMap<
+        (i32, i32),
+        Option<super::population::structures::scattered::Start>,
+    >,
+    /// `StrongholdFeature::cachedStructures`：要塞起点缓存
+    stronghold_starts: std::collections::HashMap<
+        (i32, i32),
+        Option<super::population::structures::stronghold::Start>,
+    >,
+    /// `StrongholdFeature::strongholds` + `strongholdsCalculated`
+    strongholds: super::population::structures::stronghold::Positions,
 }
 
 // biome 链内部有可变随机状态，clone 时重建一份而不是共享
@@ -64,8 +81,15 @@ impl Clone for TerrainGenerator {
             seed: self.seed,
             stack: self.stack.clone(),
             biomes: BiomeGen::new(self.seed as i64),
-            caves: self.caves.clone(),
             random: self.random.clone(),
+            surface_noise: biome_surface::SurfaceNoise::new(self.seed),
+            deco_state: self.deco_state.clone(),
+            // 结构缓存只是省重复计算，克隆时清空即可
+            mineshaft_starts: std::collections::HashMap::new(),
+            villages: std::collections::HashMap::new(),
+            scattered_starts: std::collections::HashMap::new(),
+            stronghold_starts: std::collections::HashMap::new(),
+            strongholds: None,
         }
     }
 }
@@ -73,16 +97,20 @@ impl Clone for TerrainGenerator {
 impl TerrainGenerator {
     pub fn new(seed: u32) -> Self {
         let stack = NoiseStack::new(seed);
-        let mut random = NukkitRandom::new(seed as i64);
         // biome 改由 GenLayer 链生成（对齐 MCPE 0.14.3），不再用 Nukkit 噪声选择器
         let biomes = BiomeGen::new(seed as i64);
-        let caves = Noise::new(NoiseKind::Simplex, &mut random, 4.1, 15.0, 1.0 / 200.0);
         Self {
             seed,
             stack,
             biomes,
-            caves,
-            random,
+            random: McpeRandom::new(seed),
+            surface_noise: biome_surface::SurfaceNoise::new(seed),
+            deco_state: DecoState::default(),
+            mineshaft_starts: std::collections::HashMap::new(),
+            villages: std::collections::HashMap::new(),
+            scattered_starts: std::collections::HashMap::new(),
+            stronghold_starts: std::collections::HashMap::new(),
+            strongholds: None,
         }
     }
 
@@ -90,33 +118,32 @@ impl TerrainGenerator {
         self.biomes.biome_at(x, z)
     }
 
-    fn chunk_seed(&self, chunk_x: i32, chunk_z: i32) -> i64 {
-        let base = (0xdead_beefu32 as i32) ^ (chunk_x << 8) ^ chunk_z;
-        (base as i64) ^ self.seed as i64
+    /// `RandomLevelSource::loadChunk`：`data.random.setSeed(xSeed + zSeed)`，
+    /// 两个 `unsigned int` 乘法都按 u32 回绕，且**不**混入世界种子。
+    fn chunk_seed(&self, chunk_x: i32, chunk_z: i32) -> u32 {
+        (chunk_x as u32)
+            .wrapping_mul(341_872_712)
+            .wrapping_add((chunk_z as u32).wrapping_mul(132_899_541))
     }
 
-    /// 5×5 网格点的 biome 加权 depth/scale（aet.java:229-254）
-    fn biome_grid(&self, bio: &[[u8; 10]; 10]) -> ([[f64; 5]; 5], [[f64; 5]; 5]) {
-        let mut kern = [[0.0f64; 5]; 5];
-        for dx in -2i32..=2 {
-            for dz in -2i32..=2 {
-                kern[(dx + 2) as usize][(dz + 2) as usize] =
-                    10.0 / (((dx * dx + dz * dz) as f64) + 0.2).sqrt();
-            }
-        }
-        let mut dm = [[0.1f64; 5]; 5];
-        let mut em = [[0.3f64; 5]; 5];
+    /// 5×5 网格点的 biome 加权 depth/scale（`getHeights` 的列循环前半段）
+    ///
+    /// 真源码只累加 3×3 邻域（offsetX/offsetZ 取 -1..1），且全部是 f32 运算。
+    fn biome_grid(&self, bio: &[[u8; 10]; 10]) -> ([[f32; 5]; 5], [[f32; 5]; 5]) {
+        let kern = biome_weights();
+        let mut dm = [[0.0f32; 5]; 5];
+        let mut em = [[0.0f32; 5]; 5];
         for i in 0..5usize {
             for j in 0..5usize {
-                let (cd, _) = biome_de(bio[i + 2][j + 2]);
-                let (mut se, mut sd, mut sw) = (0.0f64, 0.0f64, 0.0f64);
-                for dx in -2i32..=2 {
-                    for dz in -2i32..=2 {
+                let (center_depth, _) = biome_de(bio[i + 2][j + 2]);
+                let (mut se, mut sd, mut sw) = (0.0f32, 0.0f32, 0.0f32);
+                for dx in -1i32..=1 {
+                    for dz in -1i32..=1 {
                         let (d, e) = biome_de(
                             bio[(i as i32 + dx + 2) as usize][(j as i32 + dz + 2) as usize],
                         );
                         let mut w = kern[(dx + 2) as usize][(dz + 2) as usize] / (d + 2.0);
-                        if d > cd {
+                        if d > center_depth {
                             w /= 2.0;
                         }
                         se += e * w;
@@ -133,19 +160,8 @@ impl TerrainGenerator {
 
     pub fn generate_chunk(&mut self, world: &mut GenWorld, chunk_x: i32, chunk_z: i32) {
         self.random.set_seed(self.chunk_seed(chunk_x, chunk_z));
-        let base_x = chunk_x * 16;
-        let base_z = chunk_z * 16;
-
-        // 4 格分辨率 biome，覆盖 -2..+7（aet.java:52）
-        let mut bio = [[0u8; 10]; 10];
-        for i in 0..10 {
-            for j in 0..10 {
-                bio[i][j] = self.pick_biome(
-                    base_x + (i as i32 - 2) * 4,
-                    base_z + (j as i32 - 2) * 4,
-                );
-            }
-        }
+        // 4 格分辨率 biome（`fillRawBiomeData`，未经 VoronoiZoom），覆盖 -2..+7
+        let bio = self.biomes.raw_biomes(chunk_x, chunk_z);
         self.build_chunk(world, chunk_x, chunk_z, &bio);
     }
 
@@ -160,73 +176,13 @@ impl TerrainGenerator {
         self.random.set_seed(self.chunk_seed(chunk_x, chunk_z));
         let base_x = chunk_x * 16;
         let base_z = chunk_z * 16;
-        let (dm, em) = self.biome_grid(bio);
+        let dens = self.height_density(chunk_x, chunk_z, bio);
 
-        // 5×17×5 高度场
-        let pos = (chunk_x as f64 * 4.0, 0.0, chunk_z as f64 * 4.0);
-        let min_l = self.stack.min_limit.get_region(pos, 5, 17, 5, S_LIMIT);
-        let max_l = self.stack.max_limit.get_region(pos, 5, 17, 5, S_LIMIT);
-        let main_n = self.stack.main_noise.get_region(pos, 5, 17, 5, S_MAIN);
-        let depth_n = self.stack.depth_noise.get_region(pos, 5, 1, 5, S_DEPTH);
-
-        // 密度（aet.java:255-308）
-        let mut dens = [[0.0f64; 17]; 25];
-        for i in 0..5usize {
-            for j in 0..5usize {
-                let idx = i * 5 + j;
-                let d50 = {
-                    let v = depth_n[idx] / 8000.0;
-                    let v = (if v < 0.0 { -v * 0.3 } else { v }) * 3.0 - 2.0;
-                    if v < 0.0 {
-                        (v / 2.0).max(-1.0) / 1.4 / 2.0
-                    } else {
-                        v.min(1.0) / 8.0
-                    }
-                };
-                let v56 = (dm[i][j] + d50 * 0.2) * 17.0 / 16.0;
-                let anchor = 8.5 + v56 * 4.0;
-                let scale = em[i][j];
-                for k in 0..17usize {
-                    let mut v32 = (k as f64 - anchor) * 12.0 / scale;
-                    if v32 < 0.0 {
-                        v32 *= 4.0;
-                    }
-                    let v34 = min_l[idx * 17 + k] / 512.0;
-                    let v36 = max_l[idx * 17 + k] / 512.0;
-                    let v38 = (main_n[idx * 17 + k] / 10.0 + 1.0) / 2.0;
-                    let base = if v38 < 0.0 {
-                        v34
-                    } else if v38 > 1.0 {
-                        v36
-                    } else {
-                        v34 + (v36 - v34) * v38
-                    };
-                    let mut d = base - v32;
-                    if k > 13 {
-                        let f = (k as f64 - 13.0) / 3.0;
-                        d = d * (1.0 - f) - 10.0 * f;
-                    }
-                    dens[idx][k] = d;
-                }
-            }
-        }
-
-        // surface 噪声（aet.java:111）：4 八度、scale 0.03125*2
-        let surf = self.stack.surface.get_region(
-            (base_x as f64, base_z as f64, 0.0),
-            16,
-            16,
-            1,
-            (0.0625, 0.0625, 0.0625),
-        );
-
-        // 基岩深度逐列预生成，避免与区块可变借用冲突
-        let mut bed = [[0usize; 16]; 16];
-        for x in 0..16 {
-            for z in 0..16 {
-                bed[x][z] = self.random.next_range(0, 5) as usize;
-            }
-        }
+        // surface 噪声（`perlinNoise2->getRegion`）：16×16 区域、块坐标 /16
+        let surf = self
+            .stack
+            .surface
+            .region2d((base_x as f32, base_z as f32), 16, 16, (1.0 / 16.0, 1.0 / 16.0));
 
         let Some(chunk) = world.chunk_mut(chunk_x, chunk_z) else {
             return;
@@ -241,110 +197,248 @@ impl TerrainGenerator {
             }
         }
 
-        // 三线性插值 + 填充（aet.java:55-105）
-        for i in 0..4usize {
-            for j in 0..4usize {
-                for k in 0..16usize {
-                    let g = |a: usize, b: usize, c: usize| dens[a * 5 + b][c];
-                    let c000 = g(i, j, k);
-                    let c100 = g(i + 1, j, k);
-                    let c010 = g(i, j + 1, k);
-                    let c110 = g(i + 1, j + 1, k);
-                    let c001 = g(i, j, k + 1);
-                    let c101 = g(i + 1, j, k + 1);
-                    let c011 = g(i, j + 1, k + 1);
-                    let c111 = g(i + 1, j + 1, k + 1);
-                    for dy in 0..8usize {
-                        let fy = dy as f64 / 8.0;
-                        let y = k * 8 + dy;
-                        for dx in 0..4usize {
-                            let fx = dx as f64 / 4.0;
-                            let x = i * 4 + dx;
-                            for dz in 0..4usize {
-                                let fz = dz as f64 / 4.0;
-                                let z = j * 4 + dz;
-                                let l00 = c000 + (c100 - c000) * fx;
-                                let l10 = c010 + (c110 - c010) * fx;
-                                let l01 = c001 + (c101 - c001) * fx;
-                                let l11 = c011 + (c111 - c011) * fx;
-                                let l0 = l00 + (l10 - l00) * fz;
-                                let l1 = l01 + (l11 - l01) * fz;
-                                let d = l0 + (l1 - l0) * fy;
-                                let id = if y <= bed[x][z] {
-                                    BEDROCK
-                                } else if d > 0.0 {
+        // `prepareHeights`：三线性插值用增量步进（f32），与源码逐位一致
+        for xc in 0..4usize {
+            for zc in 0..4usize {
+                let p00 = dens[xc * 5 + zc];
+                let p01 = dens[xc * 5 + zc + 1];
+                let p10 = dens[(xc + 1) * 5 + zc];
+                let p11 = dens[(xc + 1) * 5 + zc + 1];
+                for yc in 0..16usize {
+                    let (mut d00, mut d01, mut d10, mut d11) =
+                        (p00[yc], p01[yc], p10[yc], p11[yc]);
+                    let s00 = (p00[yc + 1] - d00) * 0.125;
+                    let s01 = (p01[yc + 1] - d01) * 0.125;
+                    let s10 = (p10[yc + 1] - d10) * 0.125;
+                    let s11 = (p11[yc + 1] - d11) * 0.125;
+                    for j in (1..=8usize).rev() {
+                        let y = yc * 8 + 8 - j;
+                        let mut at_z0 = d00;
+                        let mut at_z1 = d01;
+                        let x_step0 = (d10 - d00) * 0.25;
+                        let x_step1 = (d11 - d01) * 0.25;
+                        for k in 0..4usize {
+                            let z_step = (at_z1 - at_z0) * 0.25;
+                            let mut density = at_z0 - z_step;
+                            let x = xc * 4 + k;
+                            for l in 0..4usize {
+                                density += z_step;
+                                let z = zc * 4 + l;
+                                let id = if density > 0.0 {
                                     STONE
-                                } else if (y as i32) <= SEA_LEVEL {
+                                } else if y < 63 {
                                     STILL_WATER
                                 } else {
                                     AIR
                                 };
                                 chunk.set_block(x, y, z, id);
                             }
+                            at_z0 += x_step0;
+                            at_z1 += x_step1;
                         }
+                        d00 += s00;
+                        d01 += s01;
+                        d10 += s10;
+                        d11 += s11;
                     }
                 }
             }
         }
 
-        // surface 层（aet.java:108-167）：从 y=127 向下，首个石头处铺草/沙，
-        // 厚度 = s/3 + 3 + rand*0.25，以下依次铺 filler
-        let mut thick = [[0i32; 16]; 16];
-        for z in 0..16 {
-            for x in 0..16 {
-                thick[x][z] =
-                    (surf[x * 16 + z] / 3.0 + 3.0 + self.random.next_double() * 0.25) as i32;
+        // 表面层（`Biome::buildSurfaceAt`）：x 外层、z 内层，逐列消耗 `data.random`
+        for x in 0..16usize {
+            for z in 0..16usize {
+                let cfg = biome_config::get(chunk.biome_id(x, z));
+                biome_surface::build_surface_at(
+                    &self.surface_noise,
+                    chunk,
+                    cfg,
+                    base_x + x as i32,
+                    base_z + z as i32,
+                    surf[x * 16 + z],
+                    &mut self.random,
+                );
             }
         }
-        let Some(chunk) = world.chunk_mut(chunk_x, chunk_z) else {
-            return;
-        };
-        for z in 0..16 {
-            for x in 0..16 {
-                let def = biome::biome(self.pick_biome(base_x + x as i32, base_z + z as i32));
-                let cover = def.ground_cover;
-                if cover.is_empty() {
-                    continue;
+
+        // `data.caveFeature.apply(...)`：用世界种子派生，与地表 random 无关
+        super::population::large_cave::apply(chunk, self.seed);
+        // `loadChunk` 末尾 recalcHeightmap：postProcess 期间读到的就是这份快照
+        super::population::recalc_heightmap(chunk);
+    }
+
+    /// `RandomLevelSource::getHeights`：5×17×5 密度场（全 f32，逐行照抄）
+    fn height_density(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        bio: &[[u8; 10]; 10],
+    ) -> [[f32; 17]; 25] {
+        let (dm, em) = self.biome_grid(bio);
+        let pos = (chunk_x as f32 * 4.0, 0.0, chunk_z as f32 * 4.0);
+        let min_l = self.stack.min_limit.get_region(pos, 5, 17, 5, S_MIN);
+        let max_l = self.stack.max_limit.get_region(pos, 5, 17, 5, S_MAX);
+        let main_n = self.stack.main_noise.get_region(pos, 5, 17, 5, S_MAIN);
+        let depth_n = self.stack.depth_noise.get_region(pos, 5, 1, 5, S_DEPTH);
+
+        let mut dens = [[0.0f32; 17]; 25];
+        for i in 0..5usize {
+            for j in 0..5usize {
+                let idx = i * 5 + j;
+                let mut depth_noise_value = depth_n[idx] / 8000.0;
+                if depth_noise_value < 0.0 {
+                    depth_noise_value = -depth_noise_value * 0.3;
                 }
-                let top = cover[0];
-                let filler = cover[1.min(cover.len() - 1)];
-                let mut left = -1i32;
-                for y in (0..128usize).rev() {
-                    if y <= bed[x][z] {
-                        break;
+                depth_noise_value = depth_noise_value * 3.0 - 2.0;
+                if depth_noise_value < 0.0 {
+                    depth_noise_value /= 2.0;
+                    if depth_noise_value < -1.0 {
+                        depth_noise_value = -1.0;
                     }
-                    let cur = chunk.block(x, y, z);
-                    if cur == AIR {
-                        left = -1;
-                    } else if cur == STONE {
-                        if left == -1 {
-                            left = thick[x][z];
-                            let id = if y >= 62 { top } else { filler };
-                            chunk.set_block(x, y, z, id);
-                        } else if left > 0 {
-                            left -= 1;
-                            chunk.set_block(x, y, z, filler);
-                        }
+                    depth_noise_value /= 1.4;
+                    depth_noise_value /= 2.0;
+                } else {
+                    if depth_noise_value > 1.0 {
+                        depth_noise_value = 1.0;
                     }
+                    depth_noise_value /= 8.0;
+                }
+                let mut height = dm[i][j];
+                height += depth_noise_value * 0.2;
+                height = height * 8.5 / 8.0;
+                let base_height = 8.5 + height * 4.0;
+                let scale = em[i][j];
+                for k in 0..17usize {
+                    let mut offset = (k as f32 - base_height) * 12.0 / scale;
+                    if offset < 0.0 {
+                        offset *= 4.0;
+                    }
+                    let low = min_l[idx * 17 + k] / 256.0;
+                    let high = max_l[idx * 17 + k] / 512.0;
+                    let blend = (main_n[idx * 17 + k] / 10.0 + 1.0) / 2.0;
+                    let mut density = if blend < 0.0 {
+                        low
+                    } else if blend > 1.0 {
+                        high
+                    } else {
+                        low + (high - low) * blend
+                    };
+                    density -= offset;
+                    if k > 13 {
+                        let slide = (k as f32 - 13.0) / 3.0;
+                        density = density * (1.0 - slide) + -10.0 * slide;
+                    }
+                    dens[idx][k] = density;
                 }
             }
         }
+        dens
     }
 
     pub fn populate_chunk(&mut self, world: &mut GenWorld, chunk_x: i32, chunk_z: i32) {
-        self.random.set_seed(self.chunk_seed(chunk_x, chunk_z));
+        // `RandomLevelSource::postProcess`：湖泊在装饰最前面
+        super::population::lake::apply(world, chunk_x, chunk_z, self.seed);
 
-        caves::populate(world, chunk_x, chunk_z, &self.caves);
-        ore::populate(world, chunk_x, chunk_z, &mut self.random);
+        // 结构：apply 只在 ±8 区块建候选起点（每个位置按坐标重新播种），
+        // postProcess 才真正写方块；两者都只落当前区块的列框内。
+        super::population::structures::village::prepare(
+            &mut self.villages,
+            &self.biomes,
+            self.seed,
+            chunk_x,
+            chunk_z,
+        );
+        super::population::structures::mineshaft::prepare(
+            &mut self.mineshaft_starts,
+            self.seed,
+            chunk_x,
+            chunk_z,
+            |x, z| self.biomes.biome_at(x, z),
+        );
+        super::population::structures::stronghold::prepare(
+            &mut self.stronghold_starts,
+            &mut self.strongholds,
+            &self.biomes,
+            self.seed,
+            chunk_x,
+            chunk_z,
+        );
+        super::population::structures::scattered::prepare(
+            &mut self.scattered_starts,
+            &self.biomes,
+            self.seed,
+            chunk_x,
+            chunk_z,
+        );
+        // 结构 postProcess 与地牢共用同一条随机流（源码 378-397 行）
+        let mut structure_rng = McpeRandom::new(super::population::post_process_seed(
+            self.seed, chunk_x, chunk_z,
+        ));
+        super::population::structures::village::post_process(
+            world,
+            &mut structure_rng,
+            chunk_x,
+            chunk_z,
+            &mut self.villages,
+        );
+        super::population::structures::mineshaft::post_process(
+            world,
+            &mut structure_rng,
+            chunk_x,
+            chunk_z,
+            &self.mineshaft_starts,
+        );
+        super::population::structures::stronghold::post_process(
+            world,
+            &mut structure_rng,
+            chunk_x,
+            chunk_z,
+            &mut self.stronghold_starts,
+        );
+        super::population::structures::scattered::post_process(
+            world,
+            &mut structure_rng,
+            chunk_x,
+            chunk_z,
+            &mut self.scattered_starts,
+        );
+        super::population::structures::monster_room::dungeons(
+            world,
+            &mut structure_rng,
+            chunk_x << 4,
+            chunk_z << 4,
+        );
+        // 结冰在 biome.decorate 之前（源码顺序，且不消耗随机数）
+        super::population::water::freeze(world, chunk_x, chunk_z);
+        let mut liquid_queue = super::population::liquid::TickQueue::new();
 
-        let biome_id = world
-            .chunk(chunk_x, chunk_z)
-            .map(|chunk| chunk.biome_id(7, 7))
-            .unwrap_or(0);
-        let def = biome::biome(biome_id);
-        for spec in def.populators {
-            populator::run_spec(spec, world, chunk_x, chunk_z, &mut self.random);
-        }
+        // `BiomeDecorator::decorateOres`：源码在 decorate 前重新 setSeed，
+        // 与湖泊同一个初始种子，所以这里新建一个随机源。Mesa 系群系额外补金矿。
+        let biome_id = world.biome((chunk_x << 4) + 15, (chunk_z << 4) + 15);
+        let mut decorate_random = McpeRandom::new(super::population::post_process_seed(
+            self.seed, chunk_x, chunk_z,
+        ));
+        super::population::decorator::decorate(
+            world,
+            &mut decorate_random,
+            (chunk_x << 4, 0, chunk_z << 4),
+            biome_id,
+            &self.surface_noise,
+            &mut self.deco_state,
+            &mut liquid_queue,
+        );
+
+        // `_fixWaterAlongEdges`：装饰完成后再修边界水，然后统一跑液体 tick
+        super::population::water::fix_water_along_edges(
+            world,
+            chunk_x,
+            chunk_z,
+            &mut decorate_random,
+            &mut liquid_queue,
+        );
+        super::population::liquid::tick_all(world, &mut liquid_queue);
+        // `Seasons::postProcess`：装饰完成后在最上方铺雪层
+        super::population::seasons::post_process(world, chunk_x, chunk_z, self.seed);
     }
 }
 
@@ -484,11 +578,11 @@ mod tests {
         assert!(max - min >= 10, "起伏太小: {min}..{max}");
     }
 
-    // 水面不会高过海平面
+    // 水面不会高过海平面（只看地形阶段；湖泊属于 postProcess，会产生高山水池）
     #[test]
     fn water_never_above_sea_level() {
-        let chunks = build(2024, 0, 0);
-        let chunk = center(&chunks);
+        let mut generator = Generator::terrain(2024);
+        let chunk = generator.generate(0, 0);
         for x in 0..CHUNK_WIDTH {
             for z in 0..CHUNK_WIDTH {
                 for y in (SEA_LEVEL as usize + 1)..CHUNK_HEIGHT {
@@ -505,22 +599,26 @@ mod tests {
     // 煤铁钻石矿应该存在（钻石稀少，扫多个区块）
     #[test]
     fn ores_are_generated() {
-        let chunks = build(42, 0, 0);
-        let chunk = center(&chunks);
         let mut coal = 0;
         let mut iron = 0;
-        for y in 0..CHUNK_HEIGHT {
-            for x in 0..CHUNK_WIDTH {
-                for z in 0..CHUNK_WIDTH {
-                    match chunk.block(x, y, z) {
-                        COAL_ORE => coal += 1,
-                        IRON_ORE => iron += 1,
-                        _ => {}
+        for cx in -1..=1i32 {
+            for cz in -1..=1i32 {
+                let chunks = build(42, cx, cz);
+                let chunk = at(&chunks, cx, cz);
+                for y in 0..CHUNK_HEIGHT {
+                    for x in 0..CHUNK_WIDTH {
+                        for z in 0..CHUNK_WIDTH {
+                            match chunk.block(x, y, z) {
+                                COAL_ORE => coal += 1,
+                                IRON_ORE => iron += 1,
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
         }
-        assert!(coal > 0, "没有煤矿");
+        assert!(coal > 0, "没有煤矿 coal={coal} iron={iron}");
         assert!(iron > 0, "没有铁矿");
 
         // 钻石生成概率低，扫多个区块
@@ -629,6 +727,86 @@ mod probe {
         println!("17x17 chunks: {:?}", start.elapsed());
     }
 
+    // 真实分片的调用方式：一个生成器连续装饰 17×17 区块（结构缓存可复用）
+    #[test]
+    #[ignore]
+    fn split_timing_shared_generator() {
+        let mut generator = match Generator::terrain(42) {
+            Generator::Terrain(t) => t,
+            _ => panic!("terrain"),
+        };
+        let mut terrain = HashMap::new();
+        for cx in -10..=18 {
+            for cz in -10..=18 {
+                terrain.insert((cx, cz), Chunk::empty(cx, cz));
+            }
+        }
+        {
+            let mut world = GenWorld::new(&mut terrain);
+            for cx in -10..=18 {
+                for cz in -10..=18 {
+                    generator.generate_chunk(&mut world, cx, cz);
+                }
+            }
+        }
+        let start = std::time::Instant::now();
+        let mut working = HashMap::new();
+        for cx in -8..=8 {
+            for cz in -8..=8 {
+                working.clear();
+                let mut world = GenWorld::with_base(&mut working, &terrain);
+                generator.populate_chunk(&mut world, cx, cz);
+            }
+        }
+        println!("17x17 populate, shared generator: {:?}", start.elapsed());
+    }
+
+    // 临时探针：(-11,-4) 的地表噪声值
+    #[test]
+    #[ignore]
+    fn probe_surface_values() {
+        let generator = match Generator::terrain(1337) {
+            Generator::Terrain(t) => t,
+            _ => panic!("terrain"),
+        };
+        let surf = generator
+            .stack
+            .surface
+            .region2d((-176.0, -64.0), 16, 16, (1.0 / 16.0, 1.0 / 16.0));
+        for x in 0..16 {
+            for z in 0..16 {
+                println!("V {x} {z} {}", surf[x * 16 + z]);
+            }
+        }
+    }
+
+    // 只测结构起点的生成耗时（含 ±8 扫描与缓存命中）
+    #[test]
+    #[ignore]
+    fn mineshaft_prepare_timing() {
+        let mut generator = match Generator::terrain(42) {
+            Generator::Terrain(t) => t,
+            _ => panic!("terrain"),
+        };
+        let start = std::time::Instant::now();
+        for cx in -8..=8 {
+            for cz in -8..=8 {
+                crate::level::generator::vanilla::population::structures::mineshaft::prepare(
+                    &mut generator.mineshaft_starts,
+                    42,
+                    cx,
+                    cz,
+                    |x, z| generator.biomes.biome_at(x, z),
+                );
+            }
+        }
+        println!(
+            "17x17 mineshaft prepare: {:?}, starts={}",
+            start.elapsed(),
+            generator.mineshaft_starts.values().flatten().count()
+        );
+    }
+
     // 导出用于与真实存档逐列对比的高度（test1: seed 1152860609, chunk 63,0）
     #[test]
     #[ignore]
@@ -715,4 +893,369 @@ mod probe {
             println!("HEIGHT {row:?}");
         }
     }
+
+    /// 把生成的区块导出为二进制，供 Python 与 test2 存档逐格比对。
+    /// 输入 `/tmp/compare_chunks.txt`（每行 `cx cz`），输出 `/tmp/gen_chunks.bin`：
+    /// 每区块 `cx, cz, 32768 方块（x,z,y）, 256 biome（x,z）`。
+    #[test]
+    #[ignore]
+    fn export_chunks_for_compare() {
+        use std::io::Write;
+
+        let list = std::fs::read_to_string("/tmp/compare_chunks.txt").expect("区块列表");
+        let coords: Vec<(i32, i32)> = list
+            .lines()
+            .filter_map(|line| {
+                let mut it = line.split_whitespace();
+                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            })
+            .collect();
+        let mut out =
+            std::io::BufWriter::new(std::fs::File::create("/tmp/gen_chunks.bin").expect("输出"));
+        let seed: u32 = std::env::var("GEN_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3_388_882_364);
+        let mut generator = match Generator::terrain(seed) {
+            Generator::Terrain(t) => t,
+            _ => panic!("terrain"),
+        };
+        for (cx, cz) in coords {
+            let mut chunks = HashMap::new();
+            chunks.insert((cx, cz), Chunk::empty(cx, cz));
+            {
+                let mut world = GenWorld::new(&mut chunks);
+                generator.generate_chunk(&mut world, cx, cz);
+            }
+            let chunk = chunks.get(&(cx, cz)).unwrap();
+            out.write_all(&cx.to_le_bytes()).unwrap();
+            out.write_all(&cz.to_le_bytes()).unwrap();
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y in 0..128 {
+                        out.write_all(&[chunk.block(x, y, z)]).unwrap();
+                    }
+                }
+            }
+            for x in 0..16 {
+                for z in 0..16 {
+                    out.write_all(&[chunk.biome_id(x, z)]).unwrap();
+                }
+            }
+        }
+    }
+
+    /// T8/T9 验证：3×3 地形 + 中心区块的湖泊与矿脉，输出格式同 `gen_chunks.bin`。
+    /// 输出 `/tmp/gen_post.bin`。
+    #[test]
+    #[ignore]
+    fn export_chunks_after_postprocess() {
+        use std::io::Write;
+
+        let list = std::fs::read_to_string("/tmp/compare_chunks.txt").expect("区块列表");
+        let coords: Vec<(i32, i32)> = list
+            .lines()
+            .filter_map(|line| {
+                let mut it = line.split_whitespace();
+                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            })
+            .collect();
+        let mut out =
+            std::io::BufWriter::new(std::fs::File::create("/tmp/gen_post.bin").expect("输出"));
+        // 逐格对比时用 GEN_SEED 选择存档种子
+        let seed: u32 = std::env::var("GEN_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3_388_882_364);
+        let mut generator = match Generator::terrain(seed) {
+            Generator::Terrain(t) => t,
+            _ => panic!("terrain"),
+        };
+        for (cx, cz) in coords {
+            let mut chunks = HashMap::new();
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    chunks.insert((cx + dx, cz + dz), Chunk::empty(cx + dx, cz + dz));
+                }
+            }
+            {
+                let mut world = GenWorld::new(&mut chunks);
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        generator.generate_chunk(&mut world, cx + dx, cz + dz);
+                    }
+                }
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        let (ccx, ccz) = (cx + dx, cz + dz);
+                        super::super::population::lake::apply(
+                            &mut world,
+                            ccx,
+                            ccz,
+                            seed,
+                        );
+                        super::super::population::structures::village::prepare(
+                            &mut generator.villages,
+                            &generator.biomes,
+                            seed,
+                            ccx,
+                            ccz,
+                        );
+                        super::super::population::structures::mineshaft::prepare(
+                            &mut generator.mineshaft_starts,
+                            seed,
+                            ccx,
+                            ccz,
+                            |x, z| generator.biomes.biome_at(x, z),
+                        );
+                        super::super::population::structures::stronghold::prepare(
+                            &mut generator.stronghold_starts,
+                            &mut generator.strongholds,
+                            &generator.biomes,
+                            seed,
+                            ccx,
+                            ccz,
+                        );
+                        super::super::population::structures::scattered::prepare(
+                            &mut generator.scattered_starts,
+                            &generator.biomes,
+                            seed,
+                            ccx,
+                            ccz,
+                        );
+                        let mut monster_rng =
+                            McpeRandom::new(super::super::population::post_process_seed(
+                                seed,
+                                ccx,
+                                ccz,
+                            ));
+                        super::super::population::structures::village::post_process(
+                            &mut world,
+                            &mut monster_rng,
+                            ccx,
+                            ccz,
+                            &mut generator.villages,
+                        );
+                        super::super::population::structures::mineshaft::post_process(
+                            &mut world,
+                            &mut monster_rng,
+                            ccx,
+                            ccz,
+                            &generator.mineshaft_starts,
+                        );
+                        super::super::population::structures::stronghold::post_process(
+                            &mut world,
+                            &mut monster_rng,
+                            ccx,
+                            ccz,
+                            &mut generator.stronghold_starts,
+                        );
+                        super::super::population::structures::scattered::post_process(
+                            &mut world,
+                            &mut monster_rng,
+                            ccx,
+                            ccz,
+                            &mut generator.scattered_starts,
+                        );
+                        super::super::population::structures::monster_room::dungeons(
+                            &mut world,
+                            &mut monster_rng,
+                            ccx << 4,
+                            ccz << 4,
+                        );
+                        // 结冰在环境装饰之前（源码顺序，不消耗随机数）
+                        super::super::population::water::freeze(&mut world, ccx, ccz);
+                        let mut liquid_queue =
+                            super::super::population::liquid::TickQueue::new();
+                        let mut random =
+                            McpeRandom::new(super::super::population::post_process_seed(
+                                seed,
+                                ccx,
+                                ccz,
+                            ));
+                        let biome_id = world.biome((ccx << 4) + 15, (ccz << 4) + 15);
+                        super::super::population::decorator::decorate(
+                            &mut world,
+                            &mut random,
+                            (ccx << 4, 0, ccz << 4),
+                            biome_id,
+                            &generator.surface_noise,
+                            &mut generator.deco_state,
+                            &mut liquid_queue,
+                        );
+                        super::super::population::water::fix_water_along_edges(
+                            &mut world,
+                            ccx,
+                            ccz,
+                            &mut random,
+                            &mut liquid_queue,
+                        );
+                        super::super::population::liquid::tick_all(
+                            &mut world,
+                            &mut liquid_queue,
+                        );
+                        super::super::population::seasons::post_process(
+                            &mut world,
+                            ccx,
+                            ccz,
+                            seed,
+                        );
+                    }
+                }
+            }
+            let chunk = chunks.get(&(cx, cz)).unwrap();
+            out.write_all(&cx.to_le_bytes()).unwrap();
+            out.write_all(&cz.to_le_bytes()).unwrap();
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y in 0..128 {
+                        out.write_all(&[chunk.block(x, y, z)]).unwrap();
+                    }
+                }
+            }
+            for x in 0..16 {
+                for z in 0..16 {
+                    out.write_all(&[chunk.biome_id(x, z)]).unwrap();
+                }
+            }
+        }
+    }
+
+    /// 导出 4 格 biome 网格与 5×17×5 密度场，供真源码参考实现逐位比对。
+    /// 输出 `/tmp/gen_density.bin`：每区块 `cx, cz, 100 biome（x+z*10）, 425 f32`
+    #[test]
+    #[ignore]
+    #[allow(clippy::needless_range_loop)]
+    fn export_density_for_compare() {
+        use std::io::Write;
+
+        let list = std::fs::read_to_string("/tmp/compare_chunks.txt").expect("区块列表");
+        let coords: Vec<(i32, i32)> = list
+            .lines()
+            .filter_map(|line| {
+                let mut it = line.split_whitespace();
+                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            })
+            .collect();
+        let generator = match Generator::terrain(3_388_882_364) {
+            Generator::Terrain(t) => t,
+            _ => panic!("terrain"),
+        };
+        let mut out =
+            std::io::BufWriter::new(std::fs::File::create("/tmp/gen_density.bin").expect("输出"));
+        for (cx, cz) in coords {
+            let bio = generator.biomes.raw_biomes(cx, cz);
+            let dens = generator.height_density(cx, cz, &bio);
+            out.write_all(&cx.to_le_bytes()).unwrap();
+            out.write_all(&cz.to_le_bytes()).unwrap();
+            for j in 0..10usize {
+                for i in 0..10usize {
+                    out.write_all(&[bio[i][j]]).unwrap();
+                }
+            }
+            for column in &dens {
+                for v in column {
+                    out.write_all(&v.to_le_bytes()).unwrap();
+                }
+            }
+        }
+    }
+
+    /// 诊断用：只生成单个区块（周边不生成、不装饰），验证“本区块自身装饰”是否
+    /// 与存档一致。存档里没有邻居溢入的区块应当逐格吻合。
+    #[test]
+    #[ignore]
+    fn export_chunks_solo() {
+        use std::io::Write;
+
+        let list_path = std::env::var("PROBE_COORDS")
+            .unwrap_or_else(|_| "/tmp/compare141.txt".to_string());
+        let out_path =
+            std::env::var("PROBE_OUT").unwrap_or_else(|_| "/tmp/gen_solo.bin".to_string());
+        let list = std::fs::read_to_string(&list_path).expect("区块列表");
+        let coords: Vec<(i32, i32)> = list
+            .lines()
+            .filter_map(|line| {
+                let mut it = line.split_whitespace();
+                Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+            })
+            .collect();
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&out_path).expect("输出"));
+        let seed: u32 = 1337;
+        let mut generator = match Generator::terrain(seed) {
+            Generator::Terrain(t) => t,
+            _ => panic!("terrain"),
+        };
+        for (cx, cz) in coords {
+            let mut chunks = HashMap::new();
+            chunks.insert((cx, cz), Chunk::empty(cx, cz));
+            {
+                let mut world = GenWorld::new(&mut chunks);
+                generator.generate_chunk(&mut world, cx, cz);
+                generator.populate_chunk(&mut world, cx, cz);
+            }
+            let chunk = chunks.get(&(cx, cz)).unwrap();
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y in 0..128 {
+                        out.write_all(&[chunk.block(x, y, z)]).unwrap();
+                    }
+                }
+            }
+            for x in 0..16 {
+                for z in 0..16 {
+                    out.write_all(&[chunk.biome_id(x, z)]).unwrap();
+                }
+            }
+        }
+    }
+
+    /// 诊断用：模拟服务器首次加入时 view-distance=8 的区块生成量，
+    /// 用来区分“生成太慢导致客户端超时”和“生成 panic”。
+    #[test]
+    #[ignore]
+    fn probe_spawn_view_timing() {
+        let seed = 1337u32;
+        let radius: i32 = 8;
+        let center = (1, 0);
+        let t0 = std::time::Instant::now();
+        let mut g = match Generator::terrain(seed) {
+            Generator::Terrain(t) => t,
+            _ => panic!("terrain"),
+        };
+        let mut chunks = HashMap::new();
+        for dx in -radius - 2..=radius + 2 {
+            for dz in -radius - 2..=radius + 2 {
+                let (cx, cz) = (center.0 + dx, center.1 + dz);
+                chunks.insert((cx, cz), Chunk::empty(cx, cz));
+                let mut world = GenWorld::new(&mut chunks);
+                g.generate_chunk(&mut world, cx, cz);
+            }
+        }
+        println!("terrain {:.2}s", t0.elapsed().as_secs_f64());
+
+        let mut count = 0usize;
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                let (cx, cz) = (center.0 + dx, center.1 + dz);
+                let mut working = HashMap::new();
+                {
+                    let bounds = Some(((cx - 2, cz - 2), (cx + 2, cz + 2)));
+                    let mut world = GenWorld::with_base(&mut working, &chunks).with_bounds(bounds);
+                    for ax in -1..=1 {
+                        for az in -1..=1 {
+                            g.populate_chunk(&mut world, cx + ax, cz + az);
+                        }
+                    }
+                }
+                count += 1;
+            }
+        }
+        println!(
+            "populate {} chunks {:.2}s",
+            count,
+            t0.elapsed().as_secs_f64()
+        );
+    }
+
 }

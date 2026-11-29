@@ -14,9 +14,8 @@ use crate::level::generator::Generator;
 use crate::level::generator::terrain::SEA_LEVEL;
 use crate::level::level::Level;
 use crate::level::region::RegionId;
-use crate::network::protocol::move_player::MovePlayerPacket;
 use crate::command::{self, Command, CommandSay};
-use crate::network::protocol::pid::{BATCH, LOGIN, MOVE_PLAYER, TEXT};
+use crate::network::protocol::pid::{BATCH, LOGIN, TEXT};
 use crate::network::protocol::player_list::{PlayerListEntry, PlayerListPacket};
 use crate::network::protocol::remove_player::RemovePlayerPacket;
 use crate::network::protocol::text::{TYPE_CHAT, TextPacket};
@@ -33,7 +32,6 @@ mod login;
 
 use broadcast::reply;
 use crate::entity::{ItemDrop, PlayerData, PlayerDirectory, PlayerSnapshot, PlayerState};
-use crate::level::distance::PlayerChunkTracker;
 use crate::level::WorldTime;
 use login::spawn_sequence;
 
@@ -57,8 +55,6 @@ pub const GAMEMODE_SURVIVAL: u8 = 0;
 pub const GAMEMODE_CREATIVE: u8 = 1;
 // 0.14 单个区块序列化后约 81KB 每 tick 分批下发 避免一次性打爆 UDP 缓冲
 pub const CHUNKS_PER_TICK: usize = 4;
-// 距离场每 tick 最多传播多少个节点 超了留给下 tick 单帧不卡死
-const MAX_DISTANCE_UPDATES: usize = 4096;
 
 pub struct NetworkState {
     players: HashMap<SocketAddr, PlayerState>,
@@ -77,28 +73,23 @@ pub struct NetworkState {
     drops_by_region: HashMap<RegionId, Vec<ItemDrop>>,
     // 全局玩家目录 global region 写 各 region 只读
     directory: Arc<PlayerDirectory>,
-    // 玩家归属分片 包按这个表投递
-    player_index: HashMap<SocketAddr, RegionId>,
     // 每个 UDP 端点当前生效的会话 id 同端点重连时新会话直接顶替旧会话
     // 旧会话的关闭/残留包带旧 id 会被忽略 不会误删或覆盖新玩家
     session_of: HashMap<SocketAddr, u64>,
-    // 上一轮 GC 的根集合 只在变化时重新标记
-    last_gc_roots: HashMap<RegionId, HashSet<(i32, i32)>>,
-    // 玩家区块距离场 照搬 vanilla DistanceManager 手电筒照到哪加载到哪
-    chunk_tracker: PlayerChunkTracker,
+    // 存档文件句柄 GC 的节拍（区块存活集已下沉到各分片）
     gc_ticks: u64,
     // 出生点选点结果缓存 首次算完复用 避免每次登录都跨分片同步取列高
     spawn_cache: Option<((i32, i32, i32), (f32, f32, f32))>,
     // 服务端世界时间 照搬 Nukkit Level 的 checkTime/sendTime
     world_time: WorldTime,
+    // 全服难度 /difficulty 可改 登录时下发给新玩家 默认值与 login 原硬编码一致
+    difficulty: i32,
+    // OP 名单 /op /deop 维护 来自 op.txt 玩家执行 OP 命令前统一核对
+    ops: crate::permission::OpList,
     // stop 命令触发 主循环据此优雅停机
     shutdown_requested: bool,
     // 世界名称 来自 server.toml 的 world 用于玩家上下线日志
     world_name: String,
-    // 容器(工作台/熔炉/箱子)内容与烧制进度 按方块坐标存 关窗不丢
-    containers: crate::item::containers::ContainerRegistry,
-    // 熔炉进度条同步节流 每 10 tick 一次
-    furnace_sync_ticks: u32,
     // TPS/MSPT 采样 主循环每拍写 /tps 只读
     metrics: TickMeter,
     // 各分片每秒上报的健康快照 /tps 汇总展示
@@ -108,9 +99,20 @@ pub struct NetworkState {
 }
 
 impl NetworkState {
+    // 生产环境把 RakNet 写通道交给 region 直发 必须在玩家登录前调用
+    // 测试不注入 仍通过 tick 返回下断言
+    pub fn set_network_sink(&mut self, sink: tokio::sync::mpsc::Sender<SendCmd>) {
+        self.level.set_network_sink(sink);
+    }
+
     // 启动时把 server.toml 的 max-players 灌进来 构造时先用默认值
     pub(crate) fn set_max_players(&mut self, max_players: u32) {
         self.max_players = max_players;
+    }
+
+    // 启动时读 op.txt 名单 文件不存在时用内置默认名单
+    pub(crate) fn load_ops(&mut self, path: &str) {
+        self.ops = crate::permission::OpList::load(path);
     }
 
     pub fn new(gamemode: u8) -> Self {
@@ -153,17 +155,14 @@ impl NetworkState {
             drops: Vec::new(),
             drops_by_region: HashMap::new(),
             directory,
-            player_index: HashMap::new(),
             session_of: HashMap::new(),
-            last_gc_roots: HashMap::new(),
-            chunk_tracker: PlayerChunkTracker::with_view_distance(MAX_VIEW_DISTANCE, view_distance),
             gc_ticks: 0,
             spawn_cache: None,
             world_time: WorldTime::default(),
+            difficulty: crate::network::protocol::set_difficulty::NORMAL,
+            ops: crate::permission::OpList::new(),
             shutdown_requested: false,
             world_name,
-            containers: crate::item::containers::ContainerRegistry::default(),
-            furnace_sync_ticks: 0,
             metrics: TickMeter::new(),
             region_health: HashMap::new(),
             os: OsMeter::new(),
@@ -292,7 +291,7 @@ impl NetworkState {
         };
         // 下线必须解除容器关联 否则同一端口的会话重连后
         // 还会收到指向已关闭窗口的 ContainerSetSlot 客户端会崩
-        self.containers.close(*addr);
+        // 容器关联随玩家所在分片清理
         // 同一 uuid 的玩家已经用新端点重新上线 旧端点超时收尾时不能再写盘或广播
         // 否则会覆盖新会话刚写的存档 还会发出错误的 left the game
         // 同名但 uuid 不同是另一台设备上的另一个人 两份存档各写各的 不能当重连吞掉
@@ -313,7 +312,6 @@ impl NetworkState {
         // 断开原因优先于是否进过世界 没进服也照常记一笔
         info!("{} lost connection: {}", state.username, reason);
 
-        self.player_index.remove(addr);
         // 最后一个玩家退出就立刻撤掉全部分片 区块缓存与线程一起释放
         // 不等 2 秒空闲判定 退出即回收 尽快回到冷启动基线
         if self.players.is_empty() {
@@ -322,20 +320,8 @@ impl NetworkState {
             self.drops_by_region.clear();
             self.drops.clear();
         }
-        // 把区块下发视图从所在 region 撤掉 没进过世界的不用撤
-        if state.spawned || state.spawn_pending {
-            let region = RegionId::of_block(
-                state.position.0.floor() as i32,
-                state.position.2.floor() as i32,
-            );
-            self.level.leave(*addr, region);
-            // 手电筒熄灭 照搬 DistanceManager.removePlayer
-            let chunk = (
-                state.position.0.floor() as i32 >> 4,
-                state.position.2.floor() as i32 >> 4,
-            );
-            self.chunk_tracker.remove_player(*addr, chunk);
-        }
+        // 摘归属并把玩家从属主分片撤掉 没进过世界的没有归属 内部是空操作
+        self.level.leave(*addr);
         // 新连接已经接管同名玩家 旧端点不再广播离开 也不记 left the game
         if reconnected || !state.spawned {
             return Vec::new();
@@ -375,6 +361,16 @@ impl NetworkState {
         self.players.len()
     }
 
+    // MOTD 用的在线人数 登录成功就算在线 不等区块全部下发
+    pub fn online_count(&self) -> usize {
+        self.players.values().filter(|state| state.logged_in).count()
+    }
+
+    // 已经真正进过世界的玩家数 /tps 仍按这个口径
+    pub fn spawned_count(&self) -> usize {
+        self.players.values().filter(|state| state.spawned).count()
+    }
+
     // stop 命令是否已被触发 主循环据此 break
     pub(crate) fn is_shutdown_requested(&self) -> bool {
         self.shutdown_requested
@@ -398,17 +394,20 @@ impl NetworkState {
         self.level.set_drop_age(id, 0, age);
     }
 
-    // 业务 GC 的根 距离场里挂着加载票的区块就是所有玩家的手电筒照到的地方
-    // 按 region 分组投给各分片 其余区块不可达
-    fn gc_roots(&self) -> HashMap<RegionId, HashSet<(i32, i32)>> {
-        let mut roots: HashMap<RegionId, HashSet<(i32, i32)>> = HashMap::new();
-        for &(chunk_x, chunk_z) in self.chunk_tracker.loading_chunks() {
-            roots
-                .entry(RegionId::of_chunk(chunk_x, chunk_z))
-                .or_default()
-                .insert((chunk_x, chunk_z));
+    // 存档文件句柄 GC：按玩家视野覆盖到的分片保留句柄
+    fn live_regions(&self) -> HashSet<RegionId> {
+        let reach = self.view_distance;
+        let mut live = HashSet::new();
+        for state in self.players.values() {
+            let cx = (state.position.0.floor() as i32) >> 4;
+            let cz = (state.position.2.floor() as i32) >> 4;
+            for dx in -reach..=reach {
+                for dz in -reach..=reach {
+                    live.insert(RegionId::of_chunk(cx + dx, cz + dz));
+                }
+            }
         }
-        roots
+        live
     }
 
     // global region 一帧一次 刷新玩家目录 收各分片产出并展开下行
@@ -432,18 +431,12 @@ impl NetworkState {
             .collect();
         self.directory.replace(snapshots);
 
-        // 距离场增量传播 照搬 DistanceManager.runAllUpdates 的每 tick 驱动
-        self.chunk_tracker.run_updates(MAX_DISTANCE_UPDATES);
-        // 根变化就立刻重新标记 另外每秒无条件补一次
-        // 补的这一次是给刚按需重建的分片 否则它收不到第一次标记
+        // 区块存活集由各分片自己算（本地视野 ∪ 远端兴趣），
+        // global 只按玩家视野回收存档文件句柄，每秒补一次
         self.gc_ticks += 1;
-        let roots = self.gc_roots();
-        if roots != self.last_gc_roots || self.gc_ticks.is_multiple_of(20) {
-            self.level.run_gc(&roots);
-            // 可达分片之外的存档句柄也按同一份根集合回收
-            let live: HashSet<RegionId> = roots.keys().copied().collect();
+        if self.gc_ticks.is_multiple_of(20) {
+            let live = self.live_regions();
             self.level.gc_files(&live);
-            self.last_gc_roots = roots;
         }
 
         let outbounds = self.level.drain_outbound();
@@ -469,85 +462,6 @@ impl NetworkState {
             }
         }
 
-        // 熔炉每 tick 烧制 槽位变化立即同步 进度条定期推给正在看这个容器的人
-        out.extend(self.tick_containers());
-
-        out
-    }
-
-    // 照搬 Nukkit BlockEntityFurnace.onUpdate 每 tick 推进燃料与烧制
-    // 只给打开该容器的玩家发进度 燃烧方块切换广播给视野内所有人
-    fn tick_containers(&mut self) -> Vec<SendCmd> {
-        use crate::item::containers::{KIND_FURNACE, SlotChange, slot_packet};
-        use crate::network::protocol::container::ContainerSetSlotPacket;
-
-        let mut out = Vec::new();
-        let mut lit_changes: Vec<(i32, i32, i32, bool)> = Vec::new();
-        self.furnace_sync_ticks = self.furnace_sync_ticks.wrapping_add(1);
-        let sync_progress = self.furnace_sync_ticks.is_multiple_of(10);
-        let manager = crate::item::inventory::CraftingManager::new();
-        let addrs: Vec<SocketAddr> = self.containers.opened.keys().copied().collect();
-
-        let positions: Vec<(i32, i32, i32)> = self
-            .containers
-            .blocks
-            .iter()
-            .filter(|(_, s)| s.kind == KIND_FURNACE)
-            .map(|(p, _)| *p)
-            .collect();
-
-        for pos in positions {
-            let Some(state) = self.containers.blocks.get_mut(&pos) else {
-                continue;
-            };
-            let changes = state.tick(&manager);
-            let window_id = state.window_id;
-            let viewers: Vec<SocketAddr> = addrs
-                .iter()
-                .copied()
-                .filter(|a| self.containers.pos_of(*a) == Some(pos))
-                .collect();
-
-            // 槽位变化(吃燃料/出产物/原料减少)立刻推给观察者
-            for change in changes {
-                let (slot, item) = match change {
-                    SlotChange::Smelting(i) => (0, Some(i)),
-                    SlotChange::Fuel(i) => (1, Some(i)),
-                    SlotChange::Result(i) => (2, Some(i)),
-                    SlotChange::Lit(lit) => {
-                        lit_changes.push((pos.0, pos.1, pos.2, lit));
-                        continue;
-                    }
-                };
-                let clean = item.filter(|i| i.id > 0 && i.count > 0);
-                let packet: ContainerSetSlotPacket = slot_packet(window_id, slot, clean);
-                for addr in &viewers {
-                    out.push(reply(*addr, vec![packet.encode()]));
-                }
-            }
-
-            // 熔炉进度条 ContainerSetData 暂不下发 0.14 客户端收到会闪退
-            if sync_progress {
-                // 保留节流计数 之后换别的方式同步烧制进度时直接用
-            }
-        }
-
-        // 点燃/熄火: 服务端世界也要切成 61/62 否则客户端重载区块会变回去
-        for (x, y, z, lit) in lit_changes {
-            self.level.set_furnace_lit(x, y, z, lit);
-            let meta = self
-                .containers
-                .blocks
-                .get(&(x, y, z))
-                .map(|s| s.meta)
-                .unwrap_or(0);
-            let id = if lit {
-                crate::level::generator::blocks::BURNING_FURNACE
-            } else {
-                crate::level::generator::blocks::FURNACE
-            };
-            out.extend(self.broadcast_block(x, y, z, id, meta));
-        }
         out
     }
 
@@ -673,40 +587,12 @@ impl NetworkState {
             return;
         }
 
-        // 登录由 global region 引导 移动要维护归属表 其余包全部投给属主分片消费
+        // 登录与命令由 global region 引导 其余包全部投给属主分片消费
+        // 移动包也不再在这里解析：位置权威、跨区迁移与镜像回写都在分片里完成
         match packet[1] {
             LOGIN => {
                 self.on_login(addr, packet, out);
                 return;
-            }
-            MOVE_PLAYER => {
-                // 记录最新位置与朝向(供下线存档) 同时做跨区块路由
-                if let Ok(mv) = MovePlayerPacket::decode(&packet[1..]) {
-                    let position = mv.feet_position();
-                    self.level.ensure_view(position, self.view_distance);
-                    // 手电筒跟着人走 跨区块就迁移距离场的源 照搬 ChunkMap.move
-                    let new_chunk = (
-                        position.0.floor() as i32 >> 4,
-                        position.2.floor() as i32 >> 4,
-                    );
-                    let old = self.players.get(&addr).map(|s| {
-                        (
-                            (s.position.0.floor() as i32) >> 4,
-                            (s.position.2.floor() as i32) >> 4,
-                        )
-                    });
-                    if let Some(old) = old
-                        && old != new_chunk
-                    {
-                        self.chunk_tracker.move_player(addr, old, new_chunk);
-                    }
-                    // global 侧只保留最新快照 真正的物理模拟仍在 region 里
-                    if let Some(state) = self.players.get_mut(&addr) {
-                        state.position = position;
-                        state.yaw = mv.yaw;
-                        state.pitch = mv.pitch;
-                    }
-                }
             }
             TEXT => {
                 // 斜杠命令在 global 层消费 不投分片也不进聊天广播
@@ -727,9 +613,17 @@ impl NetworkState {
             _ => {}
         }
 
-        let Some(&id) = self.player_index.get(&addr) else {
+        // 归属表共享在 Level 里 分片跨区接管时已就地更新
+        let Some(id) = self.level.player_region(addr) else {
             return;
         };
+        // 生产环境注入写通道后入站包异步投递：主线程只入队，
+        // 回包由分片直接发出，玩家状态通过 PlayersSync 事件回写。
+        if self.level.has_network_sink() {
+            self.level
+                .handle_packet_async(addr, id, packet, self.gamemode, self.view_distance);
+            return;
+        }
         let result = self
             .level
             .handle_packet(addr, id, packet, self.gamemode, self.view_distance);
@@ -767,6 +661,24 @@ impl NetworkState {
                 sync: Vec::new(),
             };
         };
+        // 统一鉴权: OP 专属命令仅控制台或名单内玩家可用
+        // 控制台 sender=None 永远放行 保证空名单时也能用 op 加人
+        if command::permission_of(&parsed) == command::Permission::Op {
+            let allowed = match sender {
+                None => true,
+                Some(addr) => self
+                    .players
+                    .get(&addr)
+                    .map(|state| self.ops.is_op(&state.username))
+                    .unwrap_or(false),
+            };
+            if !allowed {
+                return CommandOutput {
+                    messages: vec!["§cYou are not allowed to use this command".to_string()],
+                    sync: Vec::new(),
+                };
+            }
+        }
         let mut messages = Vec::new();
         let mut sync = Vec::new();
         match parsed {
@@ -815,13 +727,13 @@ impl NetworkState {
                     }
                     // 落点视野跨到的分片要先建出来 Transfer 才有接收方
                     self.level.ensure_view(mv.position, self.view_distance);
-                    if let Some(&id) = self.player_index.get(&mv.addr) {
+                    if let Some(id) = self.level.player_region(mv.addr) {
                         self.level.teleport(mv.addr, id, mv.position, mv.yaw, mv.pitch);
                     }
                 }
             }
             Command::Tps(_) => {
-                let online = self.players.values().filter(|state| state.spawned).count();
+                let online = self.spawned_count();
                 let regions: Vec<RegionHealth> = self.region_health.values().copied().collect();
                 let report =
                     command::CommandTps::Tps.execute(self.tick_stats(), &regions, online, &self.world_name);
@@ -831,6 +743,85 @@ impl NetworkState {
                 let sample = self.os_sample();
                 messages.extend(command::TopCommand::Top.execute(&sample, self.tick_stats()));
             }
+            Command::GameMode(cmd) => match cmd {
+                crate::command::CommandGameMode::Usage => {
+                    messages.push(command::gamemode::GAMEMODE_USAGE.to_string());
+                }
+                crate::command::CommandGameMode::Set { mode } => {
+                    // 全局模式切换: 更新服务端状态 后续句柄据此判断能否破坏/飞行
+                    self.gamemode = mode;
+                    // 分片里的玩家状态是玩法权威(饥饿/耐久判定) 一并刷新
+                    let peers: Vec<SocketAddr> = self.players.keys().copied().collect();
+                    for peer in peers {
+                        let Some(state) = self.players.get_mut(&peer) else {
+                            continue;
+                        };
+                        state.gamemode = mode;
+                        let updated = state.clone();
+                        if let Some(id) = self.level.player_region(peer) {
+                            self.level.sync_player(peer, id, updated);
+                        }
+                    }
+                    let bodies = vec![
+                        crate::network::protocol::set_player_gametype::SetPlayerGameTypePacket {
+                            gamemode: (mode & GAMEMODE_CREATIVE) as i32,
+                        }
+                        .encode(),
+                        // 创造放开飞行 生存收回 与登录时的权限一致
+                        crate::network::login::adventure_settings(mode).encode(),
+                    ];
+                    for peer in self.players.keys() {
+                        sync.push(SendCmd::GamePackets {
+                            addr: *peer,
+                            bodies: bodies.clone(),
+                        });
+                    }
+                    messages.push(command::CommandGameMode::success_message(mode));
+                }
+            },
+            Command::Difficulty(cmd) => match cmd {
+                crate::command::CommandDifficulty::Usage => {
+                    messages.push(command::difficulty::DIFFICULTY_USAGE.to_string());
+                }
+                crate::command::CommandDifficulty::Set { difficulty } => {
+                    self.difficulty = difficulty;
+                    // 饿死判定在分片里按玩家状态执行 同步刷新
+                    let peers: Vec<SocketAddr> = self.players.keys().copied().collect();
+                    for peer in peers {
+                        let Some(state) = self.players.get_mut(&peer) else {
+                            continue;
+                        };
+                        state.difficulty = difficulty;
+                        let updated = state.clone();
+                        if let Some(id) = self.level.player_region(peer) {
+                            self.level.sync_player(peer, id, updated);
+                        }
+                    }
+                    let body =
+                        crate::network::protocol::set_difficulty::SetDifficultyPacket { difficulty }
+                            .encode();
+                    for peer in self.players.keys() {
+                        sync.push(SendCmd::GamePackets {
+                            addr: *peer,
+                            bodies: vec![body.clone()],
+                        });
+                    }
+                    messages.push(command::CommandDifficulty::success_message(difficulty));
+                }
+            },
+            Command::Op(managed) => match managed {
+                crate::command::CommandOp::Set { name, op } => {
+                    let changed = self.ops.set(&name, op);
+                    messages.push(crate::command::CommandOp::set_message(&name, op, changed));
+                }
+                crate::command::CommandOp::List => {
+                    let names: Vec<&str> = self.ops.names_sorted();
+                    messages.extend(crate::command::CommandOp::list_message(&names));
+                }
+                crate::command::CommandOp::Usage(cmd) => {
+                    messages.push(crate::command::CommandOp::usage(cmd));
+                }
+            },
             Command::Version(op) => messages.extend(op.lines().map(str::to_string)),
             Command::Stop(_) => {
                 self.shutdown_requested = true;
