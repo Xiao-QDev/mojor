@@ -45,12 +45,14 @@ impl Generator {
         Self::Flat
     }
 
-    pub fn terrain(seed: u32) -> Self {
-        Self::Terrain(Box::new(TerrainGenerator::new(seed)))
+    // 种子按 32 位有符号解释: 负数在 vanilla 算法里取补码位模式,
+    // RTG 保留负值本身(其内部按 i64 处理) 两者都与各自的原始实现一致
+    pub fn terrain(seed: impl Into<i64>) -> Self {
+        Self::Terrain(Box::new(TerrainGenerator::new(seed.into() as i32 as u32)))
     }
 
-    pub fn realistic(seed: u32) -> Self {
-        Self::Realistic(Box::new(RealisticTerrain::new(seed as i64)))
+    pub fn realistic(seed: impl Into<i64>) -> Self {
+        Self::Realistic(Box::new(RealisticTerrain::new(seed.into())))
     }
 
     // 启动日志用

@@ -29,7 +29,7 @@ pub async fn run(
     gamemode: u8,
     storage: ChunkLoader,
     generator: Generator,
-    seed: u32,
+    seed: i32,
     view_distance: i32,
     io_workers: usize,
     world_name: String,

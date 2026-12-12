@@ -79,7 +79,7 @@ impl Config {
             self.server.generator = v;
         }
         if let Ok(v) = std::env::var("MOJOR_SEED")
-            && let Ok(n) = v.parse::<u32>()
+            && let Ok(n) = v.parse::<i64>()
         {
             self.server.seed = n;
         }
@@ -151,6 +151,19 @@ mod tests {
     fn io_workers_zero_means_auto() {
         let mojor = MoJorConfig::default();
         assert!(mojor.effective_io_workers() >= 1);
+    }
+
+    // 种子是 32 位有符号值 负数必须能正常解析 不能拖垮整份配置
+    #[test]
+    fn negative_seed_parses_from_toml() {
+        let cfg: ServerConfig = toml::from_str("seed = -123\n").unwrap();
+        assert_eq!(cfg.seed, -123);
+        assert_eq!(cfg.bind, ServerConfig::default().bind);
+
+        // 32 位无符号的大种子也要能读 内部取低 32 位
+        let cfg: ServerConfig = toml::from_str("seed = 3_388_882_364\n").unwrap();
+        assert_eq!(cfg.seed, 3_388_882_364);
+        assert_eq!(cfg.seed as i32, 3_388_882_364u32 as i32);
     }
 
     // 文件不存在时要按模板创建出来 再读取解析

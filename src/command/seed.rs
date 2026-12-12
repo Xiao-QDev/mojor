@@ -8,7 +8,8 @@ pub enum CommandSeed {
 
 impl CommandSeed {
     // 执行逻辑归到本模块 直接按种子拼装文案
-    pub fn execute(&self, seed: u32) -> Vec<String> {
+    // 种子是 32 位有符号值 负数按原样展示 与客户端配置一致
+    pub fn execute(&self, seed: i32) -> Vec<String> {
         vec![format!("Seed: {seed}")]
     }
 }

@@ -246,7 +246,8 @@ async fn main() -> Result<()> {
             config.gamemode,
             storage,
             generator,
-            config.seed,
+            // 客户端与指令只承载 32 位种子 取低 32 位(负数按补码)
+            config.seed as i32,
             config.view_distance,
             config.mojor.effective_io_workers(),
             config.world.clone(),

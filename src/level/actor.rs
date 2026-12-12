@@ -3314,6 +3314,52 @@ mod tests {
         RegionPlayer::new(state, radius)
     }
 
+    // global 分配 eid 后回投 属主分片应清除该格方块并广播 AddEntity(type=66)
+    // 关键: 必须先发 UpdateBlock(AIR) 再发 AddEntity 否则客户端原位置留"假沙子"
+    #[test]
+    fn falling_block_spawns_entity_and_clears_block() {
+        use crate::network::protocol::pid::{ADD_ENTITY, UPDATE_BLOCK};
+        let region = spawn_flat(0, 0);
+        // 先在悬空处放一个沙子(下方是空气) y=10
+        region.join(
+            "127.0.0.1:50096".parse().unwrap(),
+            player_at((0.5, 5.0, 0.5), crate::config::DEFAULT_VIEW_DISTANCE),
+        );
+        // 直接回投一个下落实体(模拟 global 分配 eid=42 后的 AddFallingBlock)
+        region.set_block_for_test(0, 10, 0, crate::level::generator::blocks::SAND);
+        region.add_falling_block(42, 0, 10, 0, crate::level::generator::blocks::SAND, 0, false);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_add_entity = false;
+        let mut saw_clear_air = false;
+        loop {
+            for item in region.drain_outbound() {
+                for body in item.bodies {
+                    if body.first() == Some(&ADD_ENTITY) {
+                        saw_add_entity = true;
+                        // 校验实体类型是 66
+                        assert_eq!(&body[9..13], &66i32.to_be_bytes());
+                    }
+                    if body.first() == Some(&UPDATE_BLOCK) {
+                        // 清方块包: x=0,y=10,z=0,id=0(AIR)
+                        assert_eq!(&body[5..9], &0i32.to_be_bytes()); // x
+                        assert_eq!(&body[9..13], &0i32.to_be_bytes()); // z
+                        assert_eq!(body[13], 10); // y
+                        assert_eq!(body[14], 0); // block id AIR
+                        saw_clear_air = true;
+                    }
+                }
+            }
+            if saw_add_entity && saw_clear_air {
+                break;
+            }
+            assert!(Instant::now() < deadline, "下落实体/清方块包没有生成");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // 原格应被清空
+        assert_eq!(region.block(0, 10, 0), 0);
+    }
+
     // 停机 drain：还没照亮就发生的编辑不能在退线程时丢掉
     // 这里直接调 stop_drain 因为走完整分片时异步光照往往已经先算完了
     #[test]

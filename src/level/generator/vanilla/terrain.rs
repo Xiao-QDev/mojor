@@ -1137,7 +1137,7 @@ mod probe {
                 Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
             })
             .collect();
-        let generator = match Generator::terrain(3_388_882_364) {
+        let generator = match Generator::terrain(3_388_882_364u32) {
             Generator::Terrain(t) => t,
             _ => panic!("terrain"),
         };

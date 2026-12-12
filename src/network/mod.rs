@@ -62,8 +62,8 @@ pub struct NetworkState {
     next_eid: i64,
     gamemode: u8,
     level: Level,
-    // 传给客户端的世界种子
-    seed: u32,
+    // 传给客户端的世界种子 32 位有符号 支持负数
+    seed: i32,
     // 服务端允许的区块半径 越大一次进服要下发的区块越多
     view_distance: i32,
     // 玩家上限 来自 server.toml 的 max-players list 命令与 pong 共用
@@ -124,7 +124,7 @@ impl NetworkState {
         gamemode: u8,
         loader: ChunkLoader,
         generator: Generator,
-        seed: u32,
+        seed: i32,
         view_distance: i32,
         io_workers: usize,
         world_name: String,
@@ -137,7 +137,7 @@ impl NetworkState {
     pub fn with_world(
         gamemode: u8,
         mut level: Level,
-        seed: u32,
+        seed: i32,
         view_distance: i32,
         world_name: String,
     ) -> Self {

@@ -27,7 +27,9 @@ pub struct ServerConfig {
     pub world: String,
     // 地形生成方式 flat 或 terrain
     pub generator: String,
-    pub seed: u32,
+    // 世界种子 支持负数与 32 位无符号范围(如 3388882364)
+    // 内部按低 32 位取补码位模式 与 MCPE 客户端/原版生成器一致
+    pub seed: i64,
     // 视距 单位是区块半径 1..=MAX_VIEW_DISTANCE
     pub view_distance: i32,
 

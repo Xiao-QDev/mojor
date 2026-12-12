@@ -37,7 +37,7 @@ pub(crate) fn login_sequence(
     login: &LoginPacket,
     gamemode: u8,
     difficulty: i32,
-    seed: u32,
+    seed: i32,
     spawn_block: (i32, i32, i32),
     spawn_position: (f32, f32, f32),
     world_time: &WorldTime,
@@ -63,8 +63,8 @@ pub(crate) fn login_sequence(
     packets.push(PlayStatusPacket { status: LOGIN_SUCCESS }.encode());
     packets.push(
         StartGamePacket {
-            // 客户端不生成地形 种子只用于它自己的环境计算
-            seed: seed as i32,
+            // 客户端不生成地形 种子只用于它自己的环境计算 负值按原样下发
+            seed,
             dimension: 0,
             generator: 1,
             gamemode: (gamemode & 0x01) as i32,
